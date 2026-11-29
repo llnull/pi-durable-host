@@ -211,6 +211,11 @@
   .tool-card.ok .tc-status { color: var(--green); }
   .tool-card.running .tc-status { color: var(--amber); }
   .tool-card.sleeping .tc-status { color: var(--amber); font-weight: 700; }
+  /* 运行中的工具：命令直接摊开 + 走秒的时长（静默执行期间服务端不出帧，走秒在浏览器） */
+  .tc-cmd { white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto; }
+  .live-cmd { white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto; margin: 4px 0; }
+  .tc-status [data-elapsed], .live-block .t [data-elapsed] { color: var(--amber); }
+  .nw { white-space: nowrap; }
   .tool-card .tc-body { border-top: 1px solid var(--line); padding: 6px 12px; }
   /* image block 渲染（issue #134）：read 图片返回的 base64 块，限高预览；点击灯箱全屏放大（issue #144） */
   .tool-img { display: block; max-width: 100%; max-height: 320px; border: 1px solid var(--line); border-radius: 8px; margin: 6px 0; cursor: zoom-in; }
@@ -483,6 +488,49 @@ function linkifyFiles(escapedText) {
 const expanded = new Set();   // 展开的 run 的首条 entry id
 let filterMode = "all";
 let older = null; // 归档区：压缩 / 重置之前的对话（{ conv, before, entries, hasMore, loading }）；边界变化即清空
+// 运行中的工具的时长：起点由服务端随帧给出（任务记录的 startedAt；skew = 服务端时钟 - 本地时钟），走秒在本地——
+// 静默执行的工具（如 sleep 240）期间服务端不出任何帧，不这样做就只能看到「bash 运行中」。
+const toolClock = { skew: 0, started: {} }; // started: callId → startedAt（服务端时钟 ms）
+const outputSeen = new Map(); // callId → { len, at, approx }：输出最近一次变长的时间（approx = 页面加载时已有输出，只能从现在起算）
+let liveToolSlots = new Map(); // callId → 工具槽（render 时刷新，走秒用）
+let liveCallArgs = new Map(); // callId → 参数（走秒时取超时上限用）
+function applyToolClock(ts) {
+  if (!ts || typeof ts !== "object") return;
+  if (Number.isFinite(ts.now)) toolClock.skew = ts.now - Date.now();
+  if (ts.slots && typeof ts.slots === "object") Object.assign(toolClock.started, ts.slots);
+}
+function fmtElapsed(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return sec + "s";
+  if (sec < 3600) return Math.floor(sec / 60) + "m" + String(sec % 60).padStart(2, "0") + "s";
+  return Math.floor(sec / 3600) + "h" + String(Math.floor((sec % 3600) / 60)).padStart(2, "0") + "m";
+}
+const fmtDur = (ms) => (ms < 1000 ? Math.round(ms) + "ms" : fmtElapsed(ms));
+/** 「已运行 2m13s · 1m40s无输出 · 上限 4m20s」的各段：运行中 / 挂起中的工具才有；没有起点信息时返回空数组。 */
+function elapsedParts(t, args = {}) {
+  const started = toolClock.started[t.callId];
+  if (started === undefined) return [];
+  const el = Math.max(0, Date.now() + toolClock.skew - started);
+  const parts = [`${t.status === "sleeping" || t.status === "waiting" ? "已挂起" : "已运行"} ${fmtElapsed(el)}`];
+  if (t.status === "running") {
+    const seen = outputSeen.get(t.callId);
+    const silent = (t.output ?? "").length ? (seen ? Date.now() - seen.at : 0) : el;
+    if (silent >= 3000) parts.push(`${seen?.approx ? "≥" : ""}${fmtElapsed(silent)}无输出`);
+    if (t.name === "bash" && Number(args.timeout) > 0) parts.push(`上限 ${fmtElapsed(Number(args.timeout) * 1000)}`);
+  }
+  return parts;
+}
+/** 各段各自不换行（「8s无输出」不会被折成「无输 / 出」），段与段之间可折行。 */
+const elapsedHtml = (t, args = {}) => elapsedParts(t, args).map((p) => `<span class="nw">${esc(p)}</span>`).join(" · ");
+// 走秒：只改写时长 span，不触发重渲染（静默期间没有帧，全靠它）
+setInterval(() => {
+  for (const el of document.querySelectorAll("[data-elapsed]")) {
+    const t = liveToolSlots.get(el.dataset.elapsed);
+    if (!t) continue;
+    const html = elapsedHtml(t, liveCallArgs.get(el.dataset.elapsed) ?? {});
+    if (html && el.innerHTML !== html) el.innerHTML = html;
+  }
+}, 1000);
 let hasRendered = false;
 let followBottom = true;      // 视图跟随：内容更新时自动滚到最新（用户上翻阅读时自动关闭）
 
@@ -713,7 +761,17 @@ function toolCardHtml(call, resultEntry, liveTool) {
   const dur = resultEntry?.model?.[0]?.durationMs;
   const argObj = call.arguments ?? {};
   const args = JSON.stringify(argObj);
-  let body = `<details><summary>参数</summary><pre class="code">${esc(args.length > 800 ? args.slice(0, 800) + "…" : args)}</pre></details>`;
+  let body = "";
+  if (call.name === "bash" && typeof argObj.command === "string") {
+    // bash 的主参数就是命令本身：直接摊开。此前折叠在「参数」里，运行中（尤其是静默执行时）只看得到「bash 运行中」
+    const cmd = argObj.command;
+    body += `<pre class="code tc-cmd">${esc(cmd.length > 1200 ? cmd.slice(0, 1200) + "…" : cmd)}</pre>`;
+    const rest = Object.entries(argObj).filter(([k]) => k !== "command");
+    if (rest.length) body += `<div class="muted">${esc(rest.map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join(" · "))}</div>`;
+  } else {
+    const open = !resultEntry && liveTool?.status === "running"; // 运行中把参数摊开，看得见它在干什么
+    body += `<details${open ? " open" : ""}><summary>参数</summary><pre class="code">${esc(args.length > 800 ? args.slice(0, 800) + "…" : args)}</pre></details>`;
+  }
   if ((call.name === "write" || call.name === "edit" || call.name === "read") && typeof argObj.path === "string" && argObj.path.trim()) {
     body += `<div class="muted">📄 <a class="filelink" href="${toFileHref(argObj.path)}" target="_blank" rel="noopener noreferrer">在新窗口打开 ${esc(argObj.path)}</a></div>`;
   }
@@ -723,7 +781,7 @@ function toolCardHtml(call, resultEntry, liveTool) {
   const diag = resultEntry?.data?.diagnostics ?? liveTool?.diagnostics ?? [];
   for (const d of diag) if (d.message) body += `<div class="muted">⚠ ${esc(d.message)}</div>`;
   return `<div class="tool-card ${status}"${resultEntry ? ` data-entry="${esc(String(resultEntry.id))}"` : ""}><details open>
-    <summary class="tc-head"><span class="tc-name">🛠 ${esc(call.name)}</span><span class="tc-status">${label}${dur != null ? ` · ${dur}ms` : ""}</span></summary>
+    <summary class="tc-head"><span class="tc-name">🛠 ${esc(call.name)}</span><span class="tc-status">${label}${dur != null ? ` · ${fmtDur(dur)}` : ""}${!resultEntry && liveTool && (liveTool.status === "running" || liveTool.status === "sleeping") ? ` · <span data-elapsed="${esc(String(call.id))}">${elapsedHtml(liveTool, argObj)}</span>` : ""}</span></summary>
     <div class="tc-body">${body}</div></details></div>`;
 }
 
@@ -930,6 +988,16 @@ function render(view) {
   }
   const liveToolByCall = new Map((live.tools ?? []).map((t) => [t.callId, t]));
   const ctx = { live, busy, resultIndex, callIndex, liveToolByCall };
+  // 运行中工具的走秒数据（见文件上方 elapsedParts）：槽、参数、输出最近变长的时间
+  liveToolSlots = liveToolByCall;
+  liveCallArgs = new Map((live.tools ?? []).map((t) => [t.callId, t.details?.arguments ?? callIndex.get(t.callId)?.arguments ?? {}]));
+  for (const t of live.tools ?? []) {
+    const len = (t.output ?? "").length;
+    const seen = outputSeen.get(t.callId);
+    if (!seen) outputSeen.set(t.callId, { len, at: Date.now(), approx: len > 0 }); // 页面加载时已有输出：静默时长只能从现在起算（显示 ≥）
+    else if (seen.len !== len) outputSeen.set(t.callId, { len, at: Date.now(), approx: false });
+  }
+  for (const key of [...outputSeen.keys()]) if (!liveToolByCall.has(key)) outputSeen.delete(key);
 
   const groups = groupRuns(entries);
   const q = $("search").value.trim().toLowerCase();
@@ -1087,7 +1155,11 @@ function render(view) {
       const slotLabel = { running: "运行中", done: "已结束（落账中）", sleeping: "休眠等待", waiting: "等待子任务" }[tool.status] ?? "排队";
       const mark = tool.status === "running" ? "⏳" : tool.status === "done" ? "·" : tool.status === "sleeping" ? "⏰" : "…";
       const dropped = tool.droppedBytes ? ` · 丢弃 ${(tool.droppedBytes / 1024).toFixed(0)}KB` : "";
-      html += `<div class="live-block"><div class="t">${mark} 🛠 ${esc(tool.name)} · ${slotLabel}${dropped}</div>`;
+      // 命令 / 路径直接显示 + 走秒的时长（含「多久没出新输出」与超时上限）：此前只有「bash 运行中」，静默执行时无从判断在等什么
+      const arg = liveCallArgs.get(tool.callId) ?? {};
+      const what = typeof arg.command === "string" ? arg.command : typeof arg.path === "string" ? arg.path : typeof arg.pattern === "string" ? arg.pattern : Object.keys(arg).length ? JSON.stringify(arg) : "";
+      html += `<div class="live-block"><div class="t">${mark} 🛠 ${esc(tool.name)} · ${slotLabel}${dropped}${tool.status === "running" || tool.status === "sleeping" ? ` · <span data-elapsed="${esc(tool.callId)}">${elapsedHtml(tool, arg)}</span>` : ""}</div>`;
+      if (what && tool.status !== "done") html += `<pre class="code live-cmd">${esc(what.length > 600 ? what.slice(0, 600) + "…" : what)}</pre>`;
       if (tool.output) html += tailPre(tool.output.length > 1200 ? "…\n" + tool.output.slice(-1200) : tool.output);
     }
     for (const c of live.compactions ?? []) {
@@ -2225,6 +2297,7 @@ function applyEvent(name, data) {
   try {
     if (name === "view") {
       uiView = data;
+      applyToolClock(data.toolStarted);
       entryCache.clear(); // 结构性重置：旧缓存可能携带过时的 call/result 配对
     }
     else if (!uiView) return;
@@ -2252,6 +2325,7 @@ function applyEvent(name, data) {
       if (data.severity === "critical" || data.severity === "error") toast(`⚠ 系统事件：${data.label}${data.message ? " — " + String(data.message).slice(0, 90) : ""}`, "warn");
     } else if (name === "live") {
       uiView.docs = { ...(uiView.docs ?? {}), "pi.live": data.live };
+      applyToolClock(data.toolStarted);
     } else if (name === "docs") {
       uiView.docs = { ...(uiView.docs ?? {}), ...data.docs };
     }

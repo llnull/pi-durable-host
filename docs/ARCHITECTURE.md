@@ -55,6 +55,12 @@ pi-durable 存储无跨进程锁。`lib/lock.js` 用 `data/host.lock`（记录 P
 CLI 命令（ask/history/context/wait/status/tasks/sessions/approve/backup/config/restart）检测到 daemon 即转发 HTTP，
 避免第二个存储连接。
 
+### 运行中工具的时长：视图里没有任何时间戳（工具槽只有 name / status / output / details），准确起点在任务记录的 `startedAt`。
+daemon 在槽首次出现时先记 now 兜底，再限时（3s）从 `harness.getTask()` 取 `startedAt`，随 `view` / `live` 帧
+（`toolStarted: { now, slots }`）和 `/api/state` 下发。静默执行的工具期间服务端不出任何帧，走秒在浏览器
+（1s 定时器只改写时长 span，不重渲染；钟差 skew = 服务端时钟 − 本地时钟）。「多久没出新输出」由页面自己记输出
+最近一次变长的时间（页面加载时已有输出的只能从加载起算，显示 ≥）。
+
 ### SSE 增量协议（issue #27，PR #30）
 
 `diffFrames(oldView, newView)` 把一次 view 变化拆成多帧：`live`（仅 pi.live doc，流式主体，可丢弃）、

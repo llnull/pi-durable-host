@@ -95,7 +95,8 @@ Requires Node >= 22.19 (the `node:sqlite` ExperimentalWarning can be ignored).
 - **Context debugging (⚿)**: hover a run header → **⚿** button → overlay showing exactly what the model saw at that question
   (`Conversation.context(at)`, same origin as `fork(at)`). Debug post-steer drift, compaction boundaries, context drift
 - **Composer**: `/` command palette (host commands + custom commands from `~/.pi/agent/prompts/*.md`, argument semantics shared with pi CLI); `@` file completion; ↑ recalls the last message; drafts auto-saved; queue/steer choice while busy
-- **Sidebar**: live runs, queued inbox, approvals panel (one-click approve/dismiss), usage (per model, cost when rates known), task graph, workspace files. Every panel **collapses via its title** (remembered in localStorage; collapsed approvals/inbox show a count badge)
+- **Running tools**: the command is shown outright (bash args are no longer folded under "parameters"), with a ticking elapsed time, how long since the last output, and the timeout cap — a silently running command (e.g. `sleep 240; …`) is obvious at a glance; the elapsed time stays correct after opening the page mid-run or a daemon restart (the start comes from the task record's `startedAt`)
+- **Sidebar**: live run, queued inbox, approvals panel, usage (per model, cost when rates known), task graph, workspace files. Every panel **collapses via its title** (remembered in localStorage; collapsed approvals/inbox show a count badge)
 - **Focus mode**: hide sidebar, narrow reading column
 - SSE auto-reconnect (view recovers seamlessly after daemon hot restart)
 
