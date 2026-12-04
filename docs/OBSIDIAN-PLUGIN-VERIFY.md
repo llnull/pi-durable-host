@@ -34,6 +34,7 @@
 | 危险命令在 Obsidian 里批准后自动继续 | ✓ | 「危险命令被拦下 → 待批（state=waiting）」（`why: 递归删除（rm -r）`，judge block）「面板待批清单列出它（本会话）」「状态栏 / 徽标 = 等待审批」「通知：等待审批（带批准 / 拒绝）」「批准并继续：woke = delivered」「命令自动继续并完成（工具卡片 ✅）」「待批清单已清空」「批准后对应的常驻通知收起」 |
 | 回答可插入笔记 | ✓ | 「把最后一条回答插入当前笔记（光标处）」（编辑器缓冲与保存后的文件都含回答） |
 | 就当前笔记提问得到基于笔记内容的回答；只发路径 | ✓ | 「就当前笔记提问：agent 读了笔记并给出基于内容的回答 — README.md / 标题 asim-rt / 回答 asim-rt」「只发路径 + 问题，笔记正文不在请求里」「工具卡片里有 read」 |
+| 二期 #203：编辑的 diff 与回滚 | ✓ | 「能读到「文件恢复」的快照（只读它的 IndexedDB）」「agent 用 edit 改了笔记；卡片渲染 diff（+/-）与「回滚到编辑前」」「回滚前弹确认框（写明快照时间与文件）」「确认后内容恢复为编辑前（快照）」 |
 | 二期 #201：`/` 命令面板 | ✓ | 「输入 / 弹出命令面板：host 命令 + pi prompt」「前缀过滤到自定义命令」「Enter 插入命令名」「带参数后不再弹面板」「自定义命令按模板展开后发送，模型按展开内容回答」「未知命令不发送，给出提示」「host 命令 /cwd 缺参 → 用法提示，不发请求」「/help：输入区回到 / 并弹出面板」 |
 | 二期 #200：回答里的链接 | ✓ | 「回答里的 [[内部链接]] 与外链按 Obsidian 规则渲染成链接」「点击内部链接打开对应笔记」「Cmd/Ctrl+点击在新标签页打开」「点击外链交给系统浏览器（window.open）」 |
 | 二期 #199：归档回看 | ✓ | 「压缩后视图首条是分隔线 → 出现「查看此前的对话」」「归档分页加载到最早：条目 id 全部小于边界」（6 页 278 条）「面板归档区：头部标明只读、条目已渲染、脚注「已是最早」」「顶部补归档内容时保持阅读位置（用户不在底部）」 |
@@ -44,7 +45,7 @@
 | 「处理选区」真实往返 | ✓ | 「处理选区：有选区时命令可用、无选区时不可用，命令打开对话框」「请求 = 选区文本 + 要求（带出处路径），得到回答」 |
 | SSE 连不上时的轮询退路 | ✓ | 经阻断代理（REST 原样转发、`/api/events` → 404）重配插件：「SSE 被拒绝 → 退回轮询」「轮询模式：往返完成，视图经轮询更新，面板渲染回答」「恢复地址后回到 SSE」 |
 
-## `dev.mjs check` 全量输出（2026-12-04，67 项，连跑两遍一致）
+## `dev.mjs check` 全量输出（2026-12-04，71 项，连跑两遍一致）
 
 命令：`node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699`（对着开发 daemon；会调模型：六轮 run + 一次审批 + 一次中止；会打开设置页切换模型再切回；会压缩一次会话以造出分隔线来验证归档；脚本自己在 7698 起一个 SSE 阻断代理来触发轮询退路，结束后关掉）。
 
@@ -54,7 +55,7 @@
 ✔ 两条命令已注册，没有「在 Web UI 中打开」（插件与 Web UI 并行隔离） — open,bind-session «0.0s»
 ✔ 连接 daemon（协议匹配） — {"ok":true,"session":"obsidian-asim-rt","exists":true,"busy":false,"waiting":false,"waitingCount":0} «0.0s»
 ✔ 面板可打开 — leaves=1 «0.4s»
-✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt 📚 此前的对话 · 已加载 50 条（在模型上下文之外，仅供回看） 💭 思考过程 🛠 bash ✅ 完成 · 14ms echo step-1 step-1 不要调用 «0.0s»
+✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt · 模型 glm-5.4 · high — 上下文已压缩 · 之前的对话 查看此前的对话 — 显示更早（还有 137 条） 不要调用任何工具，慢慢写一篇 3000 字的长文 «0.0s»
 ✔ 保管库会话已存在 — obsidian-asim-rt «0.1s»
 ✔ 绑定 / 刷新状态不改变 daemon 的当前会话 — research → research «0.0s»
 ✔ 会话 cwd = 保管库路径 — /Users/llnull/Workspace/vibe-ws/asim-rt «0.0s»
@@ -62,7 +63,7 @@
 ✔ 重复绑定幂等（不再创建 / 改 cwd） — «0.0s»
 ✔ 状态栏文案 — Pi：空闲 «0.0s»
 ✔ 连上按会话的流（SSE） — {"mode":"sse","state":"open","conv":61557} «0.0s»
-✔ 工具卡片：运行中 → 完成，完成后带耗时 — ✅ 完成 · 8s «50.3s»
+✔ 工具卡片：运行中 → 完成，完成后带耗时 — ✅ 完成 · 8s «46.8s»
 ✔ 工具卡片：运行中走秒 + 无输出 — 已运行 7s · 7s无输出 «0.0s»
 ✔ 工具卡片：命令摊开 + 输出尾巴 — «0.0s»
 ✔ 流式文本区出现过 — «0.0s»
@@ -70,13 +71,57 @@
 ✔ 输入区回到空闲（中止 / 转向禁用） — «0.0s»
 ✔ daemon 当前会话仍未变 — «0.0s»
 ✔ 命令：就当前笔记提问 / 处理选区 / 插入最后回答 已注册 — «0.0s»
-✔ 就当前笔记提问：agent 读了笔记并给出基于内容的回答 — {"note":"README.md","title":"asim-rt","answer":"asim-rt"} «10.3s»
+✔ 就当前笔记提问：agent 读了笔记并给出基于内容的回答 — {"note":"README.md","title":"asim-rt","answer":"asim-rt"} «14.3s»
 ✔ 就当前笔记提问：只发路径 + 问题，笔记正文不在请求里 — «0.0s»
 ✔ 工具卡片里有 read（agent 自己读笔记） — «0.0s»
-✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796394374165","why":"递归删除（rm -r）","blockedAt":"2026-12-04T14:26:17.040Z","judge":{"why":"递归删除（rm -r）","severity":"block"}," «2.9s»
+✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796396208435","why":"递归删除（rm -r）","blockedAt":"2026-12-04T14:56:51.020Z","judge":{"why":"递归删除（rm -r）","severity":"block"}," «2.7s»
 ✔ 面板待批清单列出它（本会话） — «0.0s»
 ✔ 状态栏 / 徽标 = 等待审批 — Pi：等待审批 / 等待审批 «0.0s»
-✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796394313589 ```","kind":"panel","at":1796394327673},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796394373571},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963943741 «0.0s»
+✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796396147228 ```","kind":"panel","at":1796396161909},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796396207815},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963962084 «0.0s»
+✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝 «0.0s»
+✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796395984353","rm -rf /tmp/pdh-approve-1796396208435"] «1.5s»
+✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 167ms «1.4s»
+✔ 待批清单已清空 — «0.0s»
+✔ 批准后对应的常驻通知收起 — tracked=0 «0.7s»
+✔ 通知：回答完成（点击打开面板） — [{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-1796396208435","kind":"approval","at":1796396211152},{"text":"✅ 回答完成：done","kind":"panel","at":1796396214040}] «0.0s»
+✔ 异常结束：轮数上限终止 run（turn_limit）→ 通知打扰 — {"failReason":"turn_limit","last":{"text":"⚠ 本轮以「turn_limit」结束","kind":"panel","at":1796396219343}} «4.7s»
+✔ 用户主动中止（aborted）：不弹任何通知，也不算「回答完成」 — {"abortReason":"aborted","added":[]} «2.3s»
+✔ 处理选区：有选区时命令可用、无选区时不可用，命令打开对话框 — {"selAvailable":true,"selUnavailable":true,"modal":true,"sel":"# asim-rt"} «1.1s»
+✔ 处理选区：请求 = 选区文本 + 要求（带出处路径），得到回答 — {"ask":"[{\"role\":\"user\",\"content\":\"以下是笔记 `README.md` 里选中的一段：\\n\\n```markdown\\n# asim-rt\\n","answer":"英语"} «5.1s»
+✔ 把最后一条回答插入当前笔记（光标处） — {"buffer":"英语\n# tmp\n","content":"英语\n# tmp\n"} «1.4s»
+✔ 输入区「插入当前笔记路径」按钮 — «0.0s»
+✔ SSE 被拒绝 → 退回轮询 — {"mode":"poll","state":"poll-ok","detail":"SSE 被拒绝（非 200、content-type 不对或来源未放行）"} «1.5s»
+✔ 轮询模式：往返完成，视图经轮询更新，面板渲染回答 — poll-ok tries= «4.5s»
+✔ 轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达 — {"status":"Pi：空闲","notices":[{"text":"✅ 回答完成：poll-ok-1-1796396230921","kind":"panel","at":1796396234509}]} «0.0s»
+✔ 恢复地址后回到 SSE — {"mode":"sse","state":"open"} «0.3s»
+✔ 设置页有「模型」「思考档位」下拉，当前模型已选中 — {"names":["daemon 地址","访问令牌","会话","模型","思考档位","run 结束后通知","连接"],"modelValue":"zai-coding-cn/glm-5.4","options":5} «0.9s»
+✔ 思考档位下拉列出当前档位 — high «0.0s»
+✔ 切换模型只改本保管库会话：模型变化、档位按新模型调整 — {"switched":{"model":{"provider":"zai-coding-cn","modelId":"glm-4.6v"},"thinkingLevel":"high","instructions":"You are the Pi Durable host agent on this machine. Be concise. Work only inside the current working directory.","cwd":"/Users/llnull/Workspace/vibe-ws/asim-rt"},"thinkingLevel":"high"} «0.1s»
+✔ daemon 当前会话（research）的模型不受影响 — {"provider":"zai-coding-cn","modelId":"glm-5.4"} «0.0s»
+✔ 切回原模型与档位 — {"model":{"provider":"zai-coding-cn","modelId":"glm-5.4"},"thinkingLevel":"high","instructions":"You are the Pi Durable host agent on this machine. Be concise. Work only inside the current working directory.","cwd":"/Users/llnull/Workspace/vibe-ws/asim-rt"} «0.0s»
+✔ 面板头部显示当前模型与档位 — daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt · 模型 glm-5.4 · high «0.0s»
+✔ 回答里的 [[内部链接]] 与外链按 Obsidian 规则渲染成链接 — {"sawLink":true,"int":"pdh-link-test","ext":"https://example.com/link-ok-1796396236645"} «4.1s»
+✔ 点击内部链接打开对应笔记 — pdh-link-test.md «0.7s»
+✔ Cmd/Ctrl+点击在新标签页打开 — leaves=2 «0.7s»
+✔ 点击外链交给系统浏览器（window.open） — https://example.com/link-ok-1796396236645 «0.0s»
+✔ 输入 / 弹出命令面板：host 命令 + pi prompt — ["/approve","/cwd","/help","/instructions","/model","/pdh-smoke-cmd"] «0.4s»
+✔ 前缀过滤到自定义命令 — ["/pdh-smoke-cmd"] «0.4s»
+✔ Enter 插入命令名 — "/pdh-smoke-cmd " «0.0s»
+✔ 带参数后不再弹面板（已有空格） — «0.4s»
+✔ 自定义命令按模板展开后发送，模型按展开内容回答 — [{"role":"user","content":"请只回复这一行：收到 hello world","timestamp":1796396243423}] «3.6s»
+✔ 未知命令不发送，给出提示 — users +0 «1.2s»
+✔ host 命令 /cwd 缺参 → 用法提示，不发请求 — «0.9s»
+✔ /help：输入区回到 / 并弹出面板 — {"value":"/","items":6} «1.2s»
+✔ 能读到「文件恢复」的快照（只读它的 IndexedDB） — {"n":1} «0.8s»
+✔ agent 用 edit 改了笔记；卡片渲染 diff（+/-）与「回滚到编辑前」 — {"rbDone":true,"diff":true} «10.9s»
+✔ 回滚前弹确认框（写明快照时间与文件） — 回滚到编辑前用「文件恢复」在 2026/12/4 22:54:19 的快照覆盖 pdh-rollback-test.md？当前内容会先进「文件恢复」，还能再回退。覆盖回去取消 «0.6s»
+✔ 确认后内容恢复为编辑前（快照） — {"after":"# 回滚测试\n\n第一行。\n第二行：原始内容。\n"} «0.3s»
+✔ 压缩后视图首条是分隔线 → 出现「查看此前的对话」 — {"boundary":62916,"first":"pi.assistant"} «0.6s»
+✔ 归档分页加载到最早：条目 id 全部小于边界 — {"pages":15,"count":715,"hasMore":false} «1.6s»
+✔ 面板归档区：头部标明只读、条目已渲染、脚注「已是最早」 — 📚 此前的对话 · 已加载 715 条（在模型上下文之外，仅供回看）⚙ 工作目录：/Users/llnull/Workspace/vibe-ws/pi-dur «0.2s»
+✔ 顶部补归档内容时保持阅读位置（用户不在底部） — {"top0":1865,"top1":5671,"grew":3806} «0.1s»
+✔ Obsidian 内检查全部通过
+``` pdh-panel-1796394313589 ```","kind":"panel","at":1796394327673},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796394373571},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963943741 «0.0s»
 ✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝 «0.0s»
 ✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796394220159","rm -rf /tmp/pdh-approve-1796394374165"] «1.5s»
 ✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 76ms «0.8s»

@@ -94,3 +94,11 @@
 .pdh-palette-name { font-family: var(--font-monospace); white-space: nowrap; }
 .pdh-palette-desc { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .pdh-palette-src { color: var(--text-faint); font-size: var(--font-ui-smaller); }
+
+/* diff 与回滚（issue #203） */
+.pdh .tc-diff { margin: 4px 0; border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); background: var(--background-secondary); max-height: 320px; overflow: auto; font-family: var(--font-monospace); font-size: var(--font-ui-smaller); }
+.pdh .dl { padding: 0 8px; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+.pdh .dl.add { background: rgba(var(--color-green-rgb), 0.16); color: var(--text-normal); }
+.pdh .dl.del { background: rgba(var(--color-red-rgb), 0.16); color: var(--text-normal); }
+.pdh .dl.ctx { color: var(--text-muted); }
+.pdh .dl.meta { color: var(--text-faint); border-top: 1px dashed var(--background-modifier-border); margin-top: 2px; padding-top: 2px; }

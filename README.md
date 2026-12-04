@@ -124,6 +124,8 @@ sidecar 调参（`data/host.json` 的 `judge.sidecar` 段）：`probeTimeoutMs`�
 - **审批只看本会话**：待批条目按所属任务 → 会话归属，别的会话（比如 Web UI 正在用的）的待批不会出现在这里
 - **归档回看**：压缩 / 重置之前的对话，置顶一行「查看此前的对话」分页加载（`/api/entries?before=`），显示为只读归档区（标明不在模型上下文里），
   顶部补内容时保持阅读位置
+- **agent 改笔记：可见、可回退**：`edit` 的工具卡片直接显示 +/- diff（工具结果自带，不算第二遍）；成功的 write / edit 卡片上有「回滚到编辑前」——
+  用 Obsidian「文件恢复」里编辑前最近的一份快照覆盖回去（只读它的快照库；需开启核心插件「文件恢复」；覆盖本身也进文件恢复，可再回退）
 - **输入区 `/` 命令面板**：host 命令（`/model` `/cwd` `/instructions` `/approve` `/help`，全部只作用于本保管库会话）+ pi prompts
   （`~/.pi/agent/prompts/*.md` 与项目 `.pi/prompts`，参数语义与 pi CLI 同源：`$1` `$ARGUMENTS` `${1:-默认}`）；↑↓ 选、Enter/Tab 插入、Esc 关；
   不认识的命令不发送
@@ -150,7 +152,8 @@ node tools/obsidian-plugin/install.mjs <保管库路径> --port 7699    # daemon
   bash 里明显的写 / 删 `.obsidian/` 也会被拦（`PI_DURABLE_VAULT_GUARD`，默认开）
 - **建议 `guard.mode = block`**（host.json）：危险命令挂起等待，在 Obsidian 的通知 / 面板里批准后自动继续；`flag` 模式只记不拦，
   插件的审批界面就没有用武之地
-- **建议开启「文件恢复」**（Obsidian 核心插件）：agent 直接改笔记，需要回退时有快照可依
+- **需要开启「文件恢复」**（Obsidian 核心插件）：agent 直接改笔记，「回滚到编辑前」读的就是它的快照；没开就没有可回退的快照
+  （快照库的存储格式没有公开文档，插件在运行时探测，对不上会明确提示而不是出错）
 - SSE 需要 daemon 放行 `app://obsidian.md` 来源（默认已放行）；连不上时插件退回轮询（每 5s），之后每 60s 重试 SSE。daemon 要是 1.6 之前的版本（没有按会话的接口），
   绑定时的 cwd 会落到「当前会话」上——先把 daemon 升到当前代码再用插件。开发回路与真实 Obsidian 验证记录见
   `docs/OBSIDIAN-PLUGIN-VERIFY.md`；`node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699` 在真实 Obsidian 里跑整套断言
