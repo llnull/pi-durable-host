@@ -31,6 +31,9 @@
 | `lib/daemon.js` | serve.json 发现 + CLI→daemon HTTP 转发 |
 | `lib/format.js` | CLI 输出格式化（本地直连与 daemon 转发输出一致） |
 | `test/` | node:test 单测（guard 纯函数等；零新依赖） |
+| `scripts/dev-daemon.mjs` | 隔离的开发 daemon（独立数据目录 + 端口；数据来自线上在线备份；日志 fd 直接作子进程 stdio） |
+| `scripts/ui-smoke.mjs` | 真实 headless chromium（CDP）界面冒烟：页面异常 / 控制台错误 / 关键控件断言，可截图与执行 JS |
+| `lib/cors.js` | 跨域放行白名单（Obsidian 插件的 `app://obsidian.md`；只回显来源、不开 `*`） |
 
 运行时数据（`data/`，不入库）：
 
@@ -60,6 +63,11 @@ daemon 在槽首次出现时先记 now 兜底，再限时（3s）从 `harness.ge
 （`toolStarted: { now, slots }`）和 `/api/state` 下发。静默执行的工具期间服务端不出任何帧，走秒在浏览器
 （1s 定时器只改写时长 span，不重渲染；钟差 skew = 服务端时钟 − 本地时钟）。「多久没出新输出」由页面自己记输出
 最近一次变长的时间（页面加载时已有输出的只能从加载起算，显示 ≥）。
+
+跨域（lib/cors.js）：Web UI 与 daemon 同源，不需要 CORS；Obsidian 插件所在渲染进程的来源是 `app://obsidian.md`——它的
+`requestUrl` 走主进程不受 CORS 限制，但 SSE 的 `EventSource` 与 `fetch` 是普通跨域语义，所以 daemon 对白名单来源回
+`Access-Control-Allow-Origin: <origin>`（预检 204），在请求入口用 `setHeader` 一次下发、对 json / SSE / 文件所有响应路径生效。
+只回显来源、不开 `*`；鉴权仍是 `x-token` / `?token=`，不涉及 credentials。
 
 ### SSE 增量协议（issue #27，PR #30）
 

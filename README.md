@@ -83,6 +83,7 @@ host 不维护自己的模型配置——直接读 pi CLI 的 `~/.pi/agent/`，�
 | `PI_DURABLE_IMAGES` | `read` 图片支持（默认开）；设 `0` 关闭 Photon 预处理，图片仍按模型限制原样透传 |
 | `PI_DURABLE_CODEMODE` | codemode 工具（默认关）；设 `1` 启用（也可在 `data/host.json` 的 `features.codemode` 开） |
 | `PI_DURABLE_BASH_TIMEOUT` | bash 工具默认超时秒数（默认 `300`，`0` 关闭；也可在 `data/host.json` 的 `bash.timeout` 设）。模型未传 timeout 时注入，显式传更大值时封顶——防死循环命令无限挂死 run 与热重启（issue #147） |
+| `PI_DURABLE_CORS_ORIGINS` | 追加允许跨域的来源（逗号分隔）。默认只放行 Obsidian 桌面端渲染进程的 `app://obsidian.md`（插件的 SSE / fetch 需要）；只回显白名单来源、不开 `*` |
 | `PI_DURABLE_APPROVAL_TIMEOUT` | 危险命令等待审批的上限秒数（默认 `86400`；也可在 `data/host.json` 的 `guard.approvalTimeoutSec` 设）。超时即拦截并提示重新发起 |
 
 sidecar 调参（`data/host.json` 的 `judge.sidecar` 段）：`probeTimeoutMs`（探活超时，默认 700）、`missesBeforeRestart`（进程活着但探活连续未过多少个周期才判死换血，默认 3——偶发慢不等于死亡，立即换血会掐死在途 judge 请求，issue #146）、`killWaitMs` / `escalateWaitMs`（换血时停旧等待与 SIGKILL 升级）。
@@ -238,6 +239,13 @@ daemon 显式观察 `harness.closed`：失败即记日志、清 `serve.json`、*
 - pi-durable 是实验性库，API 随版本变动（本仓库锁定依赖版本）
 - 仓库放 Windows 盘挂进 WSL（drvfs）时 SQLite WAL 性能低于 ext4；重负载建议 `PI_DURABLE_DATA_DIR` 指向 ext4
 - 单写者锁意味着同一数据目录不能同时跑两个 daemon（多实例用不同 `PI_DURABLE_DATA_DIR`）
+
+## 开发与验证（不碰线上）
+
+`scripts/dev-daemon.mjs` 用独立的数据目录和端口（默认 7699）跑当前工作树：`node scripts/dev-daemon.mjs start --fresh`
+从线上 daemon 在线备份拍一份快照（不带 `host.json`：guard=block、无 judge，适合验证审批闸门这类需要干净默认值的路径），
+`stop / restart / status / log` 同理。`node scripts/ui-smoke.mjs --url http://127.0.0.1:7699/` 用真实 headless chromium
+做界面冒烟。
 
 ## 部署节奏（改代码后）
 
