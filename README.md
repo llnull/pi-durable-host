@@ -84,6 +84,7 @@ host 不维护自己的模型配置——直接读 pi CLI 的 `~/.pi/agent/`，�
 | `PI_DURABLE_CODEMODE` | codemode 工具（默认关）；设 `1` 启用（也可在 `data/host.json` 的 `features.codemode` 开） |
 | `PI_DURABLE_BASH_TIMEOUT` | bash 工具默认超时秒数（默认 `300`，`0` 关闭；也可在 `data/host.json` 的 `bash.timeout` 设）。模型未传 timeout 时注入，显式传更大值时封顶——防死循环命令无限挂死 run 与热重启（issue #147） |
 | `PI_DURABLE_CORS_ORIGINS` | 追加允许跨域的来源（逗号分隔）。默认只放行 Obsidian 桌面端渲染进程的 `app://obsidian.md`（插件的 SSE / fetch 需要）；只回显白名单来源、不开 `*` |
+| `PI_DURABLE_VAULT_GUARD` | 保管库保护（默认开）：会话 cwd 是 Obsidian 保管库时，`write` / `edit` 不得落在 `.obsidian/` 下，bash 里明显的写 / 删 / 改也拦。设 `0` 关闭 |
 | `PI_DURABLE_APPROVAL_TIMEOUT` | 危险命令等待审批的上限秒数（默认 `86400`；也可在 `data/host.json` 的 `guard.approvalTimeoutSec` 设）。超时即拦截并提示重新发起 |
 
 sidecar 调参（`data/host.json` 的 `judge.sidecar` 段）：`probeTimeoutMs`（探活超时，默认 700）、`missesBeforeRestart`（进程活着但探活连续未过多少个周期才判死换血，默认 3——偶发慢不等于死亡，立即换血会掐死在途 judge 请求，issue #146）、`killWaitMs` / `escalateWaitMs`（换血时停旧等待与 SIGKILL 升级）。
@@ -188,6 +189,13 @@ bash 命令命中危险模式（`sudo`、`rm -r/-f`、`mkfs`、`dd of=/dev/*`、
 重新发起，run 不会无限期挂着。挂起期间热重启不丢（优雅停止只在真有调用在执行时才中止 run，后继进程接着等）；
 点「中止」会连带取消挂起的调用（审批面板标为「调用已结束」，此时批准只进清单）。`guard.mode`：`block`（默认，闸门）/
 `flag`（只审计不拦截）/ `off`。撤销对运行中的 daemon 实时生效（guard 每次调用重读文件）。
+
+#### 保管库保护（host-vault-guard）
+
+会话的工作目录是一个 Obsidian 保管库（根下有 `.obsidian/`）时，agent 的 `write` / `edit` 不得落在 `.obsidian/` 下
+（工作区布局、插件及其数据、外观都在那里），bash 里明显的写 / 删 / 改（重定向、`rm` / `mv` / `cp` / `tee` / `sed -i` / `find -delete` …）也会被拦；
+读操作（`cat` / `ls` / `grep`）不管。不是保管库的目录完全不介入。bash 的启发式不可能穷尽——真正的边界仍是审批闸门
+（`guard.mode = block`）加保管库 `AGENTS.md` 里的约定。
 
 ### judge 体检（Jev-like 判断）
 

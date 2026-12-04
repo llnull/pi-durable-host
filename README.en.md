@@ -83,6 +83,7 @@ Example custom relay (`~/.pi/agent/models.json`):
 | `PI_DURABLE_IMAGES` | `read` image support (default on); `0` disables Photon preprocessing — images still pass through as-is within model limits |
 | `PI_DURABLE_CODEMODE` | codemode tool (default: follows pi's `defaultTools`); `0` / `1` overrides (also via `features.codemode` in `data/host.json`) |
 | `PI_DURABLE_CORS_ORIGINS` | extra origins allowed cross-origin (comma-separated). Default allows only Obsidian's desktop renderer origin `app://obsidian.md` (its SSE / fetch need it); listed origins are echoed back, never `*` |
+| `PI_DURABLE_VAULT_GUARD` | vault guard (default on): when the session cwd is an Obsidian vault, `write` / `edit` must not land under `.obsidian/`, and obvious bash writes / deletes there are blocked too. `0` disables |
 | `PI_DURABLE_APPROVAL_TIMEOUT` | seconds a dangerous command waits for a decision (default `86400`; also `guard.approvalTimeoutSec` in `data/host.json`). On timeout the call is blocked and the model is told to re-propose |
 
 Requires Node >= 22.19 (the `node:sqlite` ExperimentalWarning can be ignored).
@@ -172,6 +173,14 @@ Bash commands matching dangerous patterns (`sudo`, `rm -r/-f`, `mkfs`, `dd of=/d
 - Allowed-prefix wildcards: approving `git push origin*` whitelists every command starting with it
 
 The wait has a limit (default one day; `PI_DURABLE_APPROVAL_TIMEOUT` seconds or `guard.approvalTimeoutSec` in `data/host.json`): on timeout the call is blocked and the model is told to re-propose, so a run never hangs forever. A hot restart during the wait keeps the call parked (graceful stop only aborts a run when an invocation is really executing); pressing "Abort" cancels the parked call too (the panel then shows "call ended"). `guard.mode`: `block` (default, the gate) / `flag` (audit only) / `off`. Revocations take effect live on a running daemon (the guard re-reads the file on every call).
+
+#### Vault guard (host-vault-guard)
+
+When the session's working directory is an Obsidian vault (a `.obsidian/` at its root), the agent's `write` / `edit` must not land
+under `.obsidian/` (workspace layout, plugins and their data, appearance all live there); obvious bash writes / deletes there
+(redirection, `rm` / `mv` / `cp` / `tee` / `sed -i` / `find -delete`, …) are blocked too. Reads (`cat` / `ls` / `grep`) are not.
+Directories that are not vaults are left alone. The bash heuristics cannot be exhaustive — the real boundary stays the approval gate
+(`guard.mode = block`) plus the conventions in the vault's `AGENTS.md`.
 
 ### Judge checkups (Jev-like judgments)
 

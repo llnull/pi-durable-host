@@ -19,7 +19,7 @@
 | `lib/server.js` | 常驻 daemon：HTTP + SSE 增量推送 + REST API |
 | `lib/ui.html` | Web UI（单文件，无构建步骤；单 script 块） |
 | `lib/models.js` | 模型层（复用 `~/.pi/agent` 配置；PI_DURABLE_PROVIDER → settings → models.json → auth.json 选型） |
-| `lib/extensions.js` | 自建扩展：host-project-context（AGENTS.md 注入）/ host-guard（审批闸门 + 计时 wrap）/ host-screen（工具结果护栏）/ host-team（subagent 工具） |
+| `lib/extensions.js` | 自建扩展：host-project-context（AGENTS.md 注入）/ host-guard（审批闸门 + 计时 wrap）/ host-vault-guard（Obsidian 保管库的 `.obsidian/` 保护）/ host-screen（工具结果护栏）/ host-team（subagent 工具） |
 | `lib/sessions.js` | 命名会话 ↔ conversation 映射 |
 | `lib/approvals.js` | 批准/待批清单（guard / CLI / daemon / UI 共用；tmp-file + rename 原子写） |
 | `lib/reports.js` | 系统事件（pi-durable onReport）：内存环 + judge-log 留痕 + SSE 广播 |
@@ -126,6 +126,14 @@ images 初始化失败降级为原样透传（图片仍按模型限制返回）�
   `legacy`（升级前拦截留下的条目）。UI 据此决定按钮文案（批准并继续 / 加入批准清单）。
 - 优雅停止的例外：原策略先中止当前 run 再关存储（防死循环命令卡住关停，issue #147）；但没有调用真正在执行
   （仅挂起 / 仅生成中）时不中止——否则等了半天审批的命令会在热重启时被判死。
+
+### 保管库保护（host-vault-guard）
+
+会话 cwd 是 Obsidian 保管库（`isVaultRoot`：根下有 `.obsidian/`）时介入：`write` / `edit` 的目标经 `realish`（跟随符号链接；
+目标尚不存在时逐级向上取最近存在的祖先再拼回尾部）解析后落在 `.obsidian/` 下即拦截；`bash` 用「写类动词 + .obsidian 路径段」
+的启发式（`cat` / `ls` 等读操作放行）。cwd 取自 `runtime.agent(context)`（钩子里拿会话 agent 的既定途径）；`runtime.agent()` 抛错时
+钩子抛错 = 调用被拦截（失败即关闭，与审批闸门同理）。不是保管库的目录零介入。启发式不可能穷尽——边界是审批闸门 + 保管库
+`AGENTS.md` 的约定（由 host-project-context 自动注入）。
 
 ### 系统事件（onReport）
 
