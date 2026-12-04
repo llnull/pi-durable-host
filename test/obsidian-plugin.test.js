@@ -36,18 +36,35 @@ test("会话名：按保管库派生，满足 host 的命名规则；自定义�
 	assert.equal(I.sessionNameFor("asim-rt", {}), "obsidian-asim-rt");
 });
 
-test("绑定步骤：不存在 → 创建 + 设 cwd；存在非当前 → 切换后读 cwd 再按需设置；已当前且 cwd 一致 → 无事", () => {
-	assert.deepEqual(I.bindSteps({ exists: false, current: "research", cwd: undefined, vaultPath: "/v", name: "obsidian-v" }), [
+test("绑定步骤：不存在 → 创建（不切换）+ 设 cwd；存在但 cwd 未知 → 按会话读 cwd 再按需设置；cwd 已知且一致 → 无事；不含任何切换当前会话的步骤", () => {
+	assert.deepEqual(I.bindSteps({ exists: false, cwd: undefined, vaultPath: "/v", name: "obsidian-v" }), [
 		{ op: "create", name: "obsidian-v" },
 		{ op: "setCwd", cwd: "/v" },
 	]);
-	assert.deepEqual(I.bindSteps({ exists: true, current: "research", cwd: undefined, vaultPath: "/v", name: "obsidian-v" }), [
-		{ op: "switch", name: "obsidian-v" },
+	assert.deepEqual(I.bindSteps({ exists: true, cwd: undefined, vaultPath: "/v", name: "obsidian-v" }), [
 		{ op: "readCwd" },
 		{ op: "setCwdIfChanged", cwd: "/v" },
 	]);
-	assert.deepEqual(I.bindSteps({ exists: true, current: "obsidian-v", cwd: "/elsewhere", vaultPath: "/v", name: "obsidian-v" }), [{ op: "setCwd", cwd: "/v" }]);
-	assert.deepEqual(I.bindSteps({ exists: true, current: "obsidian-v", cwd: "/v", vaultPath: "/v", name: "obsidian-v" }), []);
+	assert.deepEqual(I.bindSteps({ exists: true, cwd: "/elsewhere", vaultPath: "/v", name: "obsidian-v" }), [{ op: "setCwd", cwd: "/v" }]);
+	assert.deepEqual(I.bindSteps({ exists: true, cwd: "/v", vaultPath: "/v", name: "obsidian-v" }), []);
+	for (const steps of [I.bindSteps({ exists: true, cwd: "/v", vaultPath: "/v", name: "x" }), I.bindSteps({ exists: false, cwd: undefined, vaultPath: "/v", name: "x" })])
+		assert.ok(!steps.some((s) => s.op === "switch"), "插件不切换 daemon 的当前会话（并行隔离）");
+});
+
+test("本保管库会话的状态：运行中看会话自己的视图；等待审批只算本会话的待批（待批 → 任务 → 会话）；未绑定 → exists=false", () => {
+	const session = { name: "obsidian-v", conversationId: 77 };
+	const tasks = { 10: { conversationId: 77 }, 11: { conversationId: 5 } };
+	assert.deepEqual(I.sessionStatus({ session: null, state: null }), { exists: false, busy: false, waiting: 0 });
+	assert.deepEqual(I.sessionStatus({ session, state: { docs: {} }, pending: [], tasks }), { exists: true, busy: false, waiting: 0 });
+	assert.equal(I.sessionStatus({ session, state: { docs: { "pi.live": { run: { taskId: 3 } } } }, tasks }).busy, true);
+	const pending = [
+		{ taskId: 10, state: "waiting" }, // 本会话、仍挂起
+		{ taskId: 11, state: "waiting" }, // 别的会话的待批：不算
+		{ taskId: 10, state: "ended" }, // 本会话但调用已不在
+		{ state: "waiting" }, // 旧版条目：无坐标，不归任何会话
+	];
+	assert.equal(I.sessionStatus({ session, state: null, pending, tasks }).waiting, 1);
+	assert.equal(I.sessionStateUrl("obsidian-v"), "/api/state?session=obsidian-v&light=1");
 });
 
 test("API 客户端：JSON 请求 / 响应、token 走 x-token、非 2xx 抛带 daemon 说明的 ApiError", async () => {
@@ -73,7 +90,7 @@ test("API 客户端：JSON 请求 / 响应、token 走 x-token、非 2xx 抛带 
 	await assert.rejects(() => api.get("/api/nope"), (e) => e.status === 404 && /HTTP 404/.test(e.message));
 });
 
-test("连接结论与状态栏文案；SSE 地址带 token 查询参数", () => {
+test("连接结论与状态栏文案；SSE 地址按会话订阅、token 走查询参数", () => {
 	assert.deepEqual(I.classifyConnection({ proto: 2, current: "a", sessions: [] }), { ok: true, current: "a", sessions: [] });
 	assert.equal(I.classifyConnection({ proto: 3 }).ok, false);
 	assert.match(I.classifyConnection({ proto: 3 }).detail, /v3/);
@@ -82,8 +99,9 @@ test("连接结论与状态栏文案；SSE 地址带 token 查询参数", () => 
 	assert.equal(I.statusText({ connected: true, busy: true }), "Pi：运行中");
 	assert.equal(I.statusText({ connected: true, busy: true, waiting: true }), "Pi：等待审批", "等待审批优先于运行中");
 	assert.equal(I.statusText({ connected: true }), "Pi：空闲");
-	assert.equal(I.eventsUrl("http://127.0.0.1:7600", ""), "http://127.0.0.1:7600/api/events");
-	assert.equal(I.eventsUrl("http://127.0.0.1:7600", "a b&c"), "http://127.0.0.1:7600/api/events?token=a%20b%26c");
+	assert.equal(I.eventsUrl("http://127.0.0.1:7600", "", ""), "http://127.0.0.1:7600/api/events");
+	assert.equal(I.eventsUrl("http://127.0.0.1:7600", "a b&c", "obsidian-v"), "http://127.0.0.1:7600/api/events?session=obsidian-v&token=a%20b%26c");
+	assert.equal(I.eventsUrl("http://127.0.0.1:7600", "", "我的 保管库"), "http://127.0.0.1:7600/api/events?session=%E6%88%91%E7%9A%84%20%E4%BF%9D%E7%AE%A1%E5%BA%93");
 	assert.equal(I.normalizeBaseUrl(" http://127.0.0.1:7699/// "), "http://127.0.0.1:7699");
 	assert.equal(I.normalizeBaseUrl(""), "http://127.0.0.1:7600");
 });
