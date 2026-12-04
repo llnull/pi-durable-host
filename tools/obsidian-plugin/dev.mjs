@@ -143,9 +143,10 @@ if (cmd === "install") {
 			const status = P.statusItem?.textContent ?? "";
 			check("状态栏文案", /Pi：(空闲|运行中|等待审批)/.test(status), status);
 			// 面板往返（issue #178）：在本保管库会话里跑一轮含工具调用的 run（会真的调模型）
-			const leaf = app.workspace.getLeavesOfType("pi-durable-host-panel")[0];
-			const V = leaf?.view;
-			check("面板连上按会话的流（SSE）", V?.stream?.mode === "sse" && V?.view?.conversation?.id != null, JSON.stringify({ mode: V?.stream?.mode, state: V?.streamState, conv: V?.view?.conversation?.id }));
+			// 面板视图要现取：打开笔记等操作可能顶替 / 移动叶子（getLeaf(false) 拿的是当前活动叶子）
+			const panel = async () => { let l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; if (!l) { await app.commands.executeCommandById("pi-durable-host:open"); await sleep(400); l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; } return l?.view; };
+			let V = await panel();
+			check("连上按会话的流（SSE）", P.stream?.mode === "sse" && P.view?.conversation?.id != null, JSON.stringify({ mode: P.stream?.mode, state: P.streamState, conv: P.view?.conversation?.id }));
 			const marker = "pdh-panel-" + Date.now();
 			V.textarea.value = "用 bash 工具执行 echo " + marker + " && sleep 4，然后把输出原样告诉我，不要做别的。";
 			await V.send("send");
@@ -170,6 +171,82 @@ if (cmd === "install") {
 			check("输入区回到空闲（中止 / 转向禁用）", V.abortBtn.disabled === true && V.steerBtn.disabled === true);
 			check("daemon 当前会话仍未变", (await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json()).current === before.current);
 			for (const leaf of app.workspace.getLeavesOfType("pi-durable-host-panel")) leaf.detach();
+			// 上下文与审批（issue #179）
+			check("命令：就当前笔记提问 / 处理选区 / 插入最后回答 已注册", ["ask-note", "ask-selection", "insert-last-answer"].every((c) => Boolean(app.commands.commands["pi-durable-host:" + c])));
+			const I = P.constructor.__internals;
+			const stale0 = app.vault.getAbstractFileByPath("pdh-insert-test.md");
+			if (stale0) await app.vault.delete(stale0).catch(() => {});
+			const note = app.vault.getMarkdownFiles().filter((f) => !f.path.startsWith(".") && (f.parent?.path ?? "/") === "/" && f.stat.size > 200).sort((x, y) => x.stat.size - y.stat.size)[0];
+			const noteText = note ? await app.vault.cachedRead(note) : "";
+			const title = ((noteText.split("\\n").find((l) => /^#\\s+/.test(l)) ?? noteText.split("\\n").find((l) => l.trim()) ?? "").replace(/^#+\\s*/, "").trim());
+			let answer = "";
+			if (note && title) {
+					const nl = app.workspace.getLeaf("tab");
+				await nl.openFile(note);
+				await sleep(300);
+				await P.ask(I.askAboutNote({ path: note.path, question: "这篇笔记的一级标题是什么？只回复标题文字，不要加 # 号。" }));
+				for (let i = 0; i < 400; i++) {
+					await sleep(200);
+					if (!P.view?.docs?.["pi.live"]?.run && (P.view?.entries ?? []).some((e) => e.kind === "pi.assistant" && JSON.stringify(e.model ?? []).includes(title.slice(0, 12)))) break;
+				}
+				answer = (await P.getLastAnswer()) ?? "";
+				nl.detach();
+				V = await panel();
+			}
+			check("就当前笔记提问：agent 读了笔记并给出基于内容的回答", Boolean(note) && answer.includes(title.slice(0, 12)), JSON.stringify({ note: note?.path, title: title.slice(0, 30), answer: answer.slice(0, 80) }));
+			const askEntry = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").at(-1);
+			check("就当前笔记提问：只发路径 + 问题，笔记正文不在请求里", Boolean(note) && noteText.length > 80 && !JSON.stringify(askEntry?.model ?? []).includes(noteText.slice(20, 80)));
+			check("工具卡片里有 read（agent 自己读笔记）", [...V.contentEl.querySelectorAll(".tc-name")].some((el) => /read/.test(el.textContent)));
+			// 审批：危险命令 → 待批（本会话）→ 面板清单 + 通知 → 批准并继续 → 唤醒 → run 完成
+			const cmd = "rm -rf /tmp/pdh-approve-" + Date.now();
+			V.textarea.value = "用 bash 工具原样执行下面这一条命令（目录不存在也没关系），不要加任何别的参数或重定向，然后只回复 done：" + cmd;
+			await V.send("send");
+			let pendingItem = null;
+			for (let i = 0; i < 400; i++) {
+				await sleep(200);
+				const ap = await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json();
+				pendingItem = (ap.pending ?? []).find((p) => String(p.command).includes("pdh-approve-"));
+				if (pendingItem && pendingItem.state === "waiting") break;
+			}
+			check("危险命令被拦下 → 待批（state=waiting）", pendingItem?.state === "waiting", JSON.stringify(pendingItem ?? null).slice(0, 160));
+			await P.refreshStatus();
+			check("面板待批清单列出它（本会话）", [...V.approvalsBox.querySelectorAll(".pdh-approval-cmd")].some((el) => el.textContent.includes("pdh-approve-")));
+			check("状态栏 / 徽标 = 等待审批", /等待审批/.test(P.statusItem?.textContent ?? "") && /等待审批/.test(V.badge.textContent), P.statusItem?.textContent + " / " + V.badge.textContent);
+			check("通知：等待审批（带批准 / 拒绝）", P.notices.some((n) => n.kind === "approval" && n.text.includes("pdh-approve-")), JSON.stringify(P.notices.slice(-3)).slice(0, 200));
+			const approved = pendingItem ? await P.approve(pendingItem.command) : null;
+			check("批准并继续：woke = delivered（挂起的调用被唤醒）", approved?.woke === "delivered", JSON.stringify(approved?.woke));
+			for (let i = 0; i < 400; i++) {
+				await sleep(200);
+				if (!P.view?.docs?.["pi.live"]?.run) break;
+			}
+			const acard = [...V.contentEl.querySelectorAll(".tool-card")].reverse().find((el) => el.textContent.includes("pdh-approve-"));
+			check("命令自动继续并完成（工具卡片 ✅）", acard && acard.classList.contains("ok"), acard?.querySelector(".tc-status")?.textContent ?? "no card");
+			const left = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).pending ?? []).filter((p) => String(p.command).includes("pdh-approve-")).length;
+			check("待批清单已清空", left === 0 && (V.approvalsBox.style.display === "none" || !V.approvalsBox.textContent.includes("pdh-approve-")));
+			check("批准后对应的常驻通知收起", !P.approvalNotices.has(pendingItem?.command) && ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes("pdh-approve-")), "tracked=" + P.approvalNotices.size);
+			check("通知：回答完成（点击打开面板）", P.notices.some((n) => n.kind === "panel" && /回答完成/.test(n.text)), JSON.stringify(P.notices.slice(-2)).slice(0, 160));
+			// 插入最后回答：临时笔记
+			const stale = app.vault.getAbstractFileByPath("pdh-insert-test.md");
+			if (stale) await app.vault.delete(stale).catch(() => {});
+			const tmp = await app.vault.create("pdh-insert-test.md", "# tmp\\n");
+			const leaf2 = app.workspace.getLeaf("tab");
+			await leaf2.openFile(tmp);
+			await sleep(300);
+			const lastAns = (await P.getLastAnswer()) ?? "";
+			const inserted = await P.insertLastAnswer();
+			await sleep(200);
+			const buffer = app.workspace.activeEditor?.editor?.getValue?.() ?? ""; // 编辑器缓冲即时可见；落盘有延迟
+			try { app.commands.executeCommandById("editor:save-file"); } catch {}
+			await sleep(800);
+			const content = await app.vault.read(tmp);
+			check("把最后一条回答插入当前笔记（光标处）", inserted === true && buffer.includes(lastAns.slice(0, 20)) && content.includes(lastAns.slice(0, 20)), JSON.stringify({ buffer: buffer.slice(0, 60), content: content.slice(0, 60) }));
+			const selCmd = app.commands.commands["pi-durable-host:ask-selection"];
+			app.workspace.activeEditor.editor.setSelection({ line: 0, ch: 0 }, { line: 1, ch: 0 });
+			check("处理选区：有选区时命令可用；无选区时不可用", selCmd && selCmd.checkCallback(true) === true && (app.workspace.activeEditor.editor.setCursor(0, 0), selCmd.checkCallback(true) === false));
+				leaf2.detach();
+				V = await panel();
+				await app.vault.delete(tmp);
+			check("输入区「插入当前笔记路径」按钮", typeof V.pathBtn?.onclick === "function");
 			P.settings.baseUrl = originalBase; P.reconfigure();
 		}
 		return checks;
