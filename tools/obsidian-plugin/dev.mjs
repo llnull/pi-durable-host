@@ -7,13 +7,15 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批、上下文命令
+//                                                               在真实 Obsidian 里跑 45 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路（脚本在 7698 起 SSE 阻断代理）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
 //   open -a Obsidian --args --remote-debugging-port=9229
 // 调试端口只在本机回环可达；调试完正常重启 Obsidian 即关闭。
 import { existsSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { installInto } from "./install.mjs";
 
@@ -24,6 +26,35 @@ const opt = (name, def) => { const i = args.indexOf(name); return i === -1 ? def
 const CDP = Number(opt("--cdp", "9229"));
 
 // 安装逻辑在 install.mjs（installInto）：这里复用，不重复实现
+
+/**
+ * SSE 阻断代理（check 用）：REST 原样转发到 target，/api/events 回 404（带 CORS 头）——在真实 Obsidian 里触发插件的轮询退路。
+ * 返回关闭函数。
+ */
+function startSseBlocker(target, port) {
+	const t = new URL(target);
+	const server = http.createServer((req, res) => {
+		const origin = req.headers.origin;
+		if ((req.url ?? "").startsWith("/api/events")) {
+			res.writeHead(404, { "content-type": "application/json", ...(origin ? { "access-control-allow-origin": origin } : {}) });
+			res.end(JSON.stringify({ error: "SSE blocked by dev.mjs sse-blocker" }));
+			return;
+		}
+		const preq = http.request({ hostname: t.hostname, port: t.port || 80, path: req.url, method: req.method, headers: req.headers }, (pres) => {
+			const headers = { ...pres.headers };
+			delete headers.connection;
+			delete headers["transfer-encoding"];
+			res.writeHead(pres.statusCode ?? 502, headers);
+			pres.pipe(res);
+		});
+		preq.on("error", () => { res.writeHead(502); res.end(); });
+		req.pipe(preq);
+	});
+	return new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(port, "127.0.0.1", () => resolve(() => new Promise((r) => server.close(() => r()))));
+	});
+}
 
 async function connect() {
 	const list = await (await fetch(`http://127.0.0.1:${CDP}/json/list`)).json();
@@ -85,6 +116,9 @@ if (cmd === "install") {
 	c.close();
 } else if (cmd === "check") {
 	const base = opt("--base", "http://127.0.0.1:7699");
+	const proxyPort = Number(opt("--proxy-port", "7698"));
+	const closeProxy = await startSseBlocker(base, proxyPort);
+	const PROXY = "http://127.0.0.1:" + proxyPort;
 	const c = await connect();
 	const result = await c.evaluate(`(async () => {
 		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -130,6 +164,7 @@ if (cmd === "install") {
 			let card = null, sawRunning = false, sawStreaming = false, sawElapsed = "";
 			for (let i = 0; i < 400; i++) {
 				await sleep(100);
+				V.renderTranscript(); // 同步渲染再观察：窗口被遮挡时 Chromium 会暂停 rAF，不能靠它调度
 				const cards = V.contentEl.querySelectorAll(".tool-card");
 				if (cards.length) {
 					card = cards[cards.length - 1];
@@ -190,8 +225,14 @@ if (cmd === "install") {
 			check("面板待批清单列出它（本会话）", [...V.approvalsBox.querySelectorAll(".pdh-approval-cmd")].some((el) => el.textContent.includes("pdh-approve-")));
 			check("状态栏 / 徽标 = 等待审批", /等待审批/.test(P.statusItem?.textContent ?? "") && /等待审批/.test(V.badge.textContent), P.statusItem?.textContent + " / " + V.badge.textContent);
 			check("通知：等待审批（带批准 / 拒绝）", P.notices.some((n) => n.kind === "approval" && n.text.includes("pdh-approve-")), JSON.stringify(P.notices.slice(-3)).slice(0, 200));
-			const approved = pendingItem ? await P.approve(pendingItem.command) : null;
-			check("批准并继续：woke = delivered（挂起的调用被唤醒）", approved?.woke === "delivered", JSON.stringify(approved?.woke));
+			// 审批走真实用户路径：点通知里的「批准并继续」按钮（正式 API：DocumentFragment 交给 Notice 构造函数）
+			const noticeEl = [...document.querySelectorAll(".notice")].find((n) => (n.textContent ?? "").includes("pdh-approve-"));
+			const noticeBtns = noticeEl ? [...noticeEl.querySelectorAll("button")].map((b) => b.textContent).join("/") : "";
+			check("等待审批的通知里有「批准并继续 / 拒绝」按钮", noticeBtns === "批准并继续/拒绝", noticeBtns || "no notice");
+			noticeEl?.querySelector("button")?.click();
+			await sleep(1500);
+			const approvedList = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).approved ?? []).map((a) => a.command);
+			check("批准进入已批准清单", pendingItem ? approvedList.includes(pendingItem.command) : false, JSON.stringify(approvedList.slice(-2)));
 			for (let i = 0; i < 400; i++) {
 				await sleep(200);
 				if (!P.view?.docs?.["pi.live"]?.run) break;
@@ -202,6 +243,65 @@ if (cmd === "install") {
 			check("待批清单已清空", left === 0 && (V.approvalsBox.style.display === "none" || !V.approvalsBox.textContent.includes("pdh-approve-")));
 			check("批准后对应的常驻通知收起", !P.approvalNotices.has(pendingItem?.command) && ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes("pdh-approve-")), "tracked=" + P.approvalNotices.size);
 			check("通知：回答完成（点击打开面板）", P.notices.some((n) => n.kind === "panel" && /回答完成/.test(n.text)), JSON.stringify(P.notices.slice(-2)).slice(0, 160));
+			// 异常结束通知：把会话的 maxTurns 压到 1，让需要两轮工具的 run 被上限终止（runFailure.reason = turn_limit）→ 通知打扰；之后恢复 maxTurns
+			const post = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
+			await post("/api/config", { session: bound.name, maxTurns: 1 });
+			await P.ask("先用 bash 执行 echo step-1，看到结果后再用 bash 执行 echo step-2，最后把两步的输出告诉我。");
+			let failReason = null;
+			for (let i = 0; i < 450; i++) {
+				await sleep(200);
+				if (!P.view?.docs?.["pi.live"]?.run) { failReason = P.view?.docs?.["pi.live"]?.runFailure?.reason ?? null; break; }
+			}
+			await P.refreshStatus();
+			check("异常结束：轮数上限终止 run（turn_limit）→ 通知打扰", failReason === "turn_limit" && P.notices.some((n) => n.kind === "panel" && n.text.includes("turn_limit")), JSON.stringify({ failReason, last: P.notices.at(-1) }));
+			const noticesBefore = P.notices.length;
+			await P.ask("不要调用任何工具，慢慢写一篇 3000 字的长文，题目随意。");
+			await sleep(2000);
+			await post("/api/abort", { session: bound.name });
+			let abortReason = null;
+			for (let i = 0; i < 200; i++) {
+				await sleep(200);
+				if (!P.view?.docs?.["pi.live"]?.run) { abortReason = P.view?.docs?.["pi.live"]?.runFailure?.reason ?? null; break; }
+			}
+			await P.refreshStatus();
+			check("用户主动中止（aborted）：不弹任何通知，也不算「回答完成」", abortReason === "aborted" && P.notices.length === noticesBefore, JSON.stringify({ abortReason, added: P.notices.slice(noticesBefore) }));
+			await post("/api/config", { session: bound.name, maxTurns: null });
+			await sleep(500);
+			V = await panel();
+
+			// 处理选区：真实往返——命令 → 对话框 → 发送 → 回答
+			const selNote = note ?? app.vault.getMarkdownFiles().find((f) => !f.path.startsWith("."));
+			const sl = app.workspace.getLeaf("tab");
+			await sl.openFile(selNote);
+			await sleep(500);
+			const sed = app.workspace.activeEditor.editor;
+			sed.setSelection({ line: 0, ch: 0 }, { line: 2, ch: 0 });
+			const selText = sed.getSelection().trim();
+			const selCmd = app.commands.commands["pi-durable-host:ask-selection"];
+			const selAvailable = selCmd?.checkCallback(true) === true;
+			sed.setCursor(0, 0);
+			const selUnavailable = selCmd?.checkCallback(true) === false; // 没有选区时不可用
+			sed.setSelection({ line: 0, ch: 0 }, { line: 2, ch: 0 });
+			app.commands.executeCommandById("pi-durable-host:ask-selection");
+			await sleep(500);
+			const modal = document.querySelector(".modal-container .pdh-prompt");
+			check("处理选区：有选区时命令可用、无选区时不可用，命令打开对话框", selAvailable && selUnavailable && Boolean(modal), JSON.stringify({ selAvailable, selUnavailable, modal: Boolean(modal), sel: selText.slice(0, 40) }));
+			let sawRun = false;
+			if (modal) {
+				modal.querySelector("textarea").value = "这段文字是用什么语言写的？只回复语言名称。";
+				modal.querySelectorAll("button")[0].click(); // 发送
+				for (let i = 0; i < 400; i++) {
+					await sleep(200);
+					if (P.view?.docs?.["pi.live"]?.run) sawRun = true;
+					const lastUser = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").at(-1);
+					if (sawRun && !P.view?.docs?.["pi.live"]?.run && JSON.stringify(lastUser?.model ?? "").includes("里选中的一段")) break;
+				}
+			}
+			const selAsk = JSON.stringify((P.view?.entries ?? []).filter((e) => e.kind === "pi.user").at(-1)?.model ?? "");
+			const selAnswer = (await P.getLastAnswer()) ?? "";
+			check("处理选区：请求 = 选区文本 + 要求（带出处路径），得到回答", sawRun && selAsk.includes(selText.slice(0, 20)) && selAsk.includes("要求：这段文字是用什么语言写的") && selAsk.includes(selNote.path) && selAnswer.length > 0, JSON.stringify({ ask: selAsk.slice(0, 80), answer: selAnswer.slice(0, 60) }));
+			sl.detach();
+			V = await panel();
 			// 插入最后回答：临时笔记
 			const stale = app.vault.getAbstractFileByPath("pdh-insert-test.md");
 			if (stale) await app.vault.delete(stale).catch(() => {});
@@ -217,18 +317,42 @@ if (cmd === "install") {
 			await sleep(800);
 			const content = await app.vault.read(tmp);
 			check("把最后一条回答插入当前笔记（光标处）", inserted === true && buffer.includes(lastAns.slice(0, 20)) && content.includes(lastAns.slice(0, 20)), JSON.stringify({ buffer: buffer.slice(0, 60), content: content.slice(0, 60) }));
-			const selCmd = app.commands.commands["pi-durable-host:ask-selection"];
-			app.workspace.activeEditor.editor.setSelection({ line: 0, ch: 0 }, { line: 1, ch: 0 });
-			check("处理选区：有选区时命令可用；无选区时不可用", selCmd && selCmd.checkCallback(true) === true && (app.workspace.activeEditor.editor.setCursor(0, 0), selCmd.checkCallback(true) === false));
 				leaf2.detach();
 				V = await panel();
 				await app.vault.delete(tmp);
 			check("输入区「插入当前笔记路径」按钮", typeof V.pathBtn?.onclick === "function");
+			// SSE 轮询退路：经阻断代理（/api/events → 404，REST 原样转发）重配插件，确认退到轮询并完成一次往返，再恢复
+			P.settings.baseUrl = ${JSON.stringify(PROXY)}; P.reconfigure();
+			await sleep(1500);
+			await P.refreshStatus();
+			V = await panel();
+			check("SSE 被拒绝 → 退回轮询", P.stream?.mode === "poll" && /被拒绝/.test(P.streamDetail), JSON.stringify({ mode: P.stream?.mode, state: P.streamState, detail: P.streamDetail }));
+			let pollMark = "";
+			let pollDone = false;
+			let pollTries = "";
+			for (let attempt = 1; attempt <= 3 && !pollDone; attempt++) {
+				pollMark = "poll-ok-" + attempt + "-" + Date.now();
+				await P.ask("不要调用任何工具，只回复一行：" + pollMark);
+				for (let i = 0; i < 200; i++) {
+					await sleep(500);
+					const failure = P.view?.docs?.["pi.live"]?.runFailure?.reason ?? null;
+					if (!P.view?.docs?.["pi.live"]?.run && failure) { pollTries += attempt + ":" + failure + " "; break; } // 模型侧瞬时错误：重试
+					if (P.streamState === "poll-ok" && !P.view?.docs?.["pi.live"]?.run && (await P.getLastAnswer())?.includes(pollMark)) { pollDone = true; break; }
+				}
+			}
+			await sleep(400); // 等面板的 rAF 重绘
+			check("轮询模式：往返完成，视图经轮询更新，面板渲染回答", pollDone && [...V.contentEl.querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(pollMark)), P.streamState + " tries=" + pollTries);
+			await P.refreshStatus();
+			check("轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达", /空闲/.test(P.statusItem?.textContent ?? "") && P.notices.some((n) => n.kind === "panel" && n.text.includes(pollMark)) && [...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(pollMark) && [...n.querySelectorAll("button")].some((b) => b.textContent === "打开面板")), JSON.stringify({ status: P.statusItem?.textContent, notices: P.notices.slice(-1) }));
+			P.settings.baseUrl = ${JSON.stringify(base)}; P.reconfigure();
+			for (let i = 0; i < 40; i++) { await sleep(250); if (P.stream?.mode === "sse" && P.streamState === "open") break; }
+			check("恢复地址后回到 SSE", P.stream?.mode === "sse" && P.streamState === "open", JSON.stringify({ mode: P.stream?.mode, state: P.streamState }));
 			P.settings.baseUrl = originalBase; P.reconfigure();
 		}
 		return checks;
 	})()`);
 	c.close();
+	await closeProxy();
 	let failed = 0;
 	for (const k of result) { console.log(`${k.ok ? "✔" : "✖"} ${k.name}${k.detail ? " — " + k.detail : ""}`); if (!k.ok) failed++; }
 	console.log(failed ? `✖ ${failed} 项失败` : "✔ Obsidian 内检查全部通过");

@@ -75,5 +75,5 @@
 .pdh .pdh-actions .pdh-btn { font-size: var(--font-ui-smaller); padding: 0 var(--size-4-2); }
 .pdh-prompt { min-width: 360px; }
 .pdh-prompt h4 { margin: 0 0 6px; }
-.pdh-notice-approval .pdh-approval-btns { margin-top: 6px; }
-.pdh-notice-approval .pdh-approval-btns button { margin-right: 6px; }
+.pdh-notice-text { display: inline-block; margin-right: 8px; }
+.pdh-notice-btn { margin-left: 6px; cursor: pointer; }
