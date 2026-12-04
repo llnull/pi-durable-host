@@ -135,20 +135,20 @@ node host.js config                              # 重置存储的 cwd/model 为
 | 端点 | 说明 |
 |---|---|
 | `POST /api/ask` | `{ content, whenBusy?: "followUp"\|"steer"\|"reject", wait?, requestId?, session?, images?: [{ mimeType, data, filename? }] }`；忙时排队/转向都走这里；带图时回复附 `imageNotes`（入库前缩放 / 剔除 / 模型不支持图片的说明） |
-| `POST /api/abort` | 中止当前运行（后台任务不受影响） |
-| `POST /api/compact` | `{ instructions? }` 提交压缩任务 |
-| `POST /api/reset` | `{ note? }` 重置上下文 |
-| `POST /api/config` | `{ cwd? / instructions? / model? / thinkingLevel? / maxTurns? / compaction? }`（`null` 清除回默认；变更自动写入 `host.config` 审计条目） |
+| `POST /api/abort` | `{ session? }` 中止运行（默认当前会话；后台任务不受影响） |
+| `POST /api/compact` | `{ instructions?, session? }` 提交压缩任务 |
+| `POST /api/reset` | `{ note?, session? }` 重置上下文 |
+| `POST /api/config` | `{ cwd? / instructions? / model? / thinkingLevel? / maxTurns? / compaction?, session? }`（`null` 清除回默认；变更自动写入 `host.config` 审计条目；默认当前会话） |
 | `POST /api/sessions` | `{ action: new\|switch\|delete, name }` |
 | `POST /api/fork` | `{ entryId, name? }` 从历史条目分叉新会话并切换 |
 | `POST /api/wait-idle` | `{ timeoutMs?, session? }` 等会话空闲（外部自动化动作前的一致性保证）；超时 `{ idle: false }` |
 | `POST /api/approve` / `/api/approve/revoke` / `/api/approvals/dismiss` | 审批管理（批准/忽略会唤醒挂起等待的调用，响应带 `woke`：`delivered` = 已唤醒） |
 | `POST /api/backup` / `POST /api/restart` | 在线备份 / 热重启 |
-| `GET /api/state[?light=1]` | 全量快照（light 仅元数据，1.2KB 级；全量的 image 块与 SSE 帧同为瘦身引用，原图走 `GET /api/entry-image`）；`GET /api/events` SSE 增量推送 |
+| `GET /api/state[?light=1][&session=X]` | 全量快照（light 仅元数据，1.2KB 级；全量的 image 块与 SSE 帧同为瘦身引用，原图走 `GET /api/entry-image`）；`GET /api/events[?session=X]` SSE 增量推送——不带 `session` 跟随当前会话（Web UI），带 `session` 只看该会话、不读也不改「当前会话」（Obsidian 插件与 Web UI 并行隔离，#185） |
 | `GET /api/history` / `/api/entry?id=` / `/api/submission?id=` | transcript 与提交记录 |
 | `GET /api/context?entryId=n` | 该条目处的模型上下文（消息摘要，防倾倒） |
 | `GET /api/entries?before=n&limit=50` | 活跃段之前的更早条目（`id < before`，时间正序，image 块为瘦身引用）；`hasMore` 表示还有更早 |
-| `GET /api/judge/log` / `GET /api/judge/checkups` | judge 判断审计尾览 / run 体检记录 |
+| `GET /api/judge/log` / `GET /api/judge/checkups[?session=X]` | judge 判断审计尾览 / run 体检记录（按会话过滤） |
 | `GET /api/status` / `/api/tasks` / `/api/usage` / `/api/models` / `/api/sessions` / `/api/approvals` / `/api/files` / `/api/commands` / `/api/reports` | 状态类只读端点（`/api/reports`：本次启动以来的系统事件，全量在 `data/judge-log.jsonl` 的 `type:"report"`） |
 | `GET /files/<path>` | 工作区静态文件（路径穿越防护） |
 
@@ -253,7 +253,9 @@ daemon 显式观察 `harness.closed`：失败即记日志、清 `serve.json`、*
 `scripts/dev-daemon.mjs` 用独立的数据目录和端口（默认 7699）跑当前工作树：`node scripts/dev-daemon.mjs start --fresh`
 从线上 daemon 在线备份拍一份快照（不带 `host.json`：guard=block、无 judge，适合验证审批闸门这类需要干净默认值的路径），
 `stop / restart / status / log` 同理。`node scripts/ui-smoke.mjs --url http://127.0.0.1:7699/` 用真实 headless chromium
-做界面冒烟。
+做界面冒烟。`node scripts/isolation-smoke.mjs` 验证插件与 Web UI 的并行隔离（#185）：建探针会话、开 Web UI / 插件两条
+SSE、在探针会话里真跑几轮 run，断言帧只出现在对应的流上、切会话时并入 / 迁回不断线、体检不重复、按会话参数的接口
+不改当前会话、断开后旁路流回收——会调模型、临时切两次当前会话，所以默认也指向开发 daemon。
 
 ## 部署节奏（改代码后）
 

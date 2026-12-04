@@ -1922,6 +1922,7 @@ function renderSessions(payload) {
   }
   const sel = $("sessionSel");
   sel.innerHTML = payload.sessions.map((s) => `<option value="${esc(s.name)}"${s.name === payload.current ? " selected" : ""}>${esc(s.name)}</option>`).join("");
+  if (currentSessionName !== payload.current) loadJudgeCheckups(payload.current); // 首次拿到会话名 / 切换会话：体检记录整份重装
   currentSessionName = payload.current;
   updateTitle();
 }
@@ -2279,11 +2280,20 @@ const screenFlags = []; // 最近护栏命中（SSE 'screen' 事件 + 初始拉�
 const reports = []; // 系统事件（SSE 'report' + 初始拉取 /api/reports，pi-durable onReport）；新的在前
 let reportsSince = ""; // daemon 启动时间（环在重启后清零）
 
+/** 拉取某个会话的体检记录（只装当前会话的：插件与 Web UI 并行隔离，issue #185）；会话变了就整份重装 */
+let judgeCheckupsSession = null;
+async function loadJudgeCheckups(session) {
+  judgeCheckupsSession = session;
+  judgeCheckups.clear();
+  try {
+    const { items } = await api(`/api/judge/checkups?session=${encodeURIComponent(session)}`);
+    if (judgeCheckupsSession !== session) return; // 期间又切了会话
+    for (const c of items ?? []) judgeCheckups.set(String(c.runFirstId), c);
+  } catch {}
+}
 /** 初始拉取体检记录（页面加载/刷新后也能看到历史徽标） */
 (async () => {
   try {
-    const { items } = await api("/api/judge/checkups");
-    for (const c of items ?? []) judgeCheckups.set(String(c.runFirstId), c);
     const scr = await api("/api/judge/screen").catch(() => null);
     for (const r of (scr?.items ?? []).slice().reverse()) screenFlags.unshift(r);
     const rep = await api("/api/reports").catch(() => null);
