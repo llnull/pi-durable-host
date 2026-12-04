@@ -34,7 +34,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireLock, releaseLock } from "./lib/lock.js";
 import { buildDataset } from "./lib/dataset.js";
-import { ApprovalDecision, DEFAULT_APPROVAL_TIMEOUT_MS, buildGuard, buildProjectContext, buildScreen, SubagentExtension } from "./lib/extensions.js";
+import { ApprovalDecision, DEFAULT_APPROVAL_TIMEOUT_MS, buildGuard, buildProjectContext, buildScreen, buildVaultGuard, SubagentExtension } from "./lib/extensions.js";
 import { createJudge } from "./lib/judge.js";
 import { createReportLog } from "./lib/reports.js";
 import { openModelLayer, piToolEnabled } from "./lib/models.js";
@@ -161,6 +161,8 @@ async function buildRegistry() {
 		registry.install(createFitImagesExtension(images));
 	}
 	registry.install(buildProjectContext()); // injects workspace AGENTS.md when present
+	// 保管库保护（issue #176）：会话 cwd 是 Obsidian 保管库时，write / edit / bash 不得改动 .obsidian/。默认开，PI_DURABLE_VAULT_GUARD=0 关。
+	if (!/^(0|false|off)$/i.test(String(process.env.PI_DURABLE_VAULT_GUARD ?? ""))) registry.install(buildVaultGuard());
 	registry.install(buildGuard({ approvalsFile: APPROVALS_FILE, timingLog: TIMING_LOG, judge: JUDGE, mode: cfgOr("PI_DURABLE_GUARD", "guard", "mode") ?? "block", bashTimeout: BASH_TIMEOUT, approvalTimeoutMs: APPROVAL_TIMEOUT_MS }));
 	if (SCREEN) {
 		const hostScreen = buildScreen({
