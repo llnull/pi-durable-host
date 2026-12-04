@@ -358,3 +358,32 @@ test("静态检查：`new (obsidian.X(args))` 这种写法会先不带 new 调�
 	assert.ok(src.includes("new (obsidian.Setting)(containerEl)"));
 	assert.ok(src.includes("new (obsidian.Notice)("));
 });
+
+test("归档区（issue #199）：边界 = 最新分隔线的 head（活跃段首条）；没有分隔线没有归档；会话 / 边界变了作废；分页前插去重；下一次 before", () => {
+	const marker = { id: 60, head: 50, kind: "pi.compaction" };
+	const view = { conversation: { id: 7 }, entries: [{ id: 50, kind: "pi.assistant" }, { id: 51, kind: "pi.user" }, marker, { id: 61, kind: "pi.user" }] };
+	assert.equal(I.archiveBoundary(view), 50, "分隔线在视图中部：边界是它的 head，不是它自己的 id");
+	assert.equal(I.archiveBoundary({ conversation: { id: 7 }, entries: [{ id: 1, kind: "pi.user" }] }), null, "没有分隔线就没有归档");
+	assert.equal(I.archiveBoundary({ conversation: { id: 7 }, entries: [{ id: 5, head: 0, kind: "pi.compaction" }] }), null, "非法 head 忽略");
+	assert.equal(I.archiveBoundary(null), null);
+	assert.equal(I.archiveBoundary({ entries: [] }), null);
+	const a0 = { conv: 7, before: 50, entries: [], hasMore: true, loading: false };
+	assert.equal(I.archiveValid(a0, view), true);
+	assert.equal(I.archiveValid(a0, { ...view, conversation: { id: 8 } }), false, "换会话作废");
+	assert.equal(I.archiveValid(a0, { ...view, entries: [...view.entries, { id: 70, head: 61, kind: "pi.compaction" }] }), false, "出现新的分隔线（边界前移）作废");
+	assert.equal(I.archiveValid(null, view), false);
+	assert.equal(I.archiveNextBefore(a0), 50, "还没加载过：从边界开始");
+	const page1 = { before: 50, items: [{ id: 48, kind: "pi.user" }, { id: 49, kind: "pi.assistant" }], hasMore: true };
+	const a1 = I.mergeArchive({ ...a0, loading: true }, page1);
+	assert.deepEqual(a1.entries.map((e) => e.id), [48, 49]);
+	assert.equal(a1.hasMore, true);
+	assert.equal(a1.loading, false);
+	assert.equal(a0.entries.length, 0, "入参不改");
+	assert.equal(I.archiveNextBefore(a1), 48, "下一次从已加载的首条开始");
+	const a2 = I.mergeArchive(a1, { items: [{ id: 46, kind: "pi.user" }, { id: 47, kind: "pi.assistant" }, { id: 48, kind: "pi.user" }, null], hasMore: false });
+	assert.deepEqual(a2.entries.map((e) => e.id), [46, 47, 48, 49], "前插 + 按 id 去重 + 丢坏条目");
+	assert.equal(a2.hasMore, false);
+	assert.deepEqual(I.mergeArchive(a0, { items: [], hasMore: false }).entries, [], "一页都没有：空归档、已是最早");
+	assert.equal(I.archiveSig(null), "none");
+	assert.equal(I.archiveSig(a1), "2:true:false");
+});

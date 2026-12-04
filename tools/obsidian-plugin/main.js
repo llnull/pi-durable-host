@@ -341,6 +341,35 @@ function askBody({ content, decision, busy, session }) {
 	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
 }
 // ---------------------------------------------------------------------------
+// 归档区的纯逻辑（issue #199）：压缩 / 重置之前的对话，用 /api/entries?before= 分页回看（只读，不在模型上下文里）。
+// 边界 = 视图首条（分隔线 / head marker）的 id；会话或边界变了归档作废；与 Web UI 的归档区同义
+// ---------------------------------------------------------------------------
+
+/**
+ * 归档边界：视图里最新一道分隔线（head marker：压缩摘要 / 重置，entry.head = 活跃段首条的 id）的 head——与 lib/format.js
+ * 的 activeEntries 同源（活跃段 = id ≥ head，视图已按它裁剪，所以也等于视图首条的 id）。没有分隔线 → 没有归档（历史就是活跃段）。
+ */
+function archiveBoundary(view) {
+	const marker = (view?.entries ?? []).findLast((e) => e && e.head !== undefined);
+	return Number.isInteger(marker?.head) && marker.head >= 1 ? marker.head : null;
+}
+/** 归档是否仍然有效：会话或边界变了就作废（重新开始）。 */
+function archiveValid(archive, view) {
+	return Boolean(archive) && archive.conv === (view?.conversation?.id ?? null) && archive.before === archiveBoundary(view);
+}
+/** 把一页（时间正序）并进归档：前插、按 id 去重；返回新对象，不改入参。 */
+function mergeArchive(archive, page) {
+	const items = (page?.items ?? []).filter((e) => e && Number.isInteger(e.id));
+	const have = new Set((archive?.entries ?? []).map((e) => e.id));
+	const fresh = items.filter((e) => !have.has(e.id));
+	return { ...archive, entries: [...fresh, ...(archive?.entries ?? [])], hasMore: Boolean(page?.hasMore), loading: false };
+}
+/** 下一次分页的 before：已加载归档的首条 id，没有就是边界。 */
+function archiveNextBefore(archive) {
+	return archive?.entries?.length ? archive.entries[0].id : (archive?.before ?? null);
+}
+
+// ---------------------------------------------------------------------------
 // 模型与思考档位的纯逻辑（issue #196）：目录来自 daemon 的 GET /api/models（复用本机 pi 配置），按 provider 分组；
 // 每个模型自带 thinkingLevels（由 thinkingLevelMap 决定）。只改本保管库会话：POST /api/config { session, model, thinkingLevel }
 // ---------------------------------------------------------------------------
@@ -598,6 +627,12 @@ class PromptModal extends (obsidian ? obsidian.Modal : class {}) {
 	}
 }
 
+const p0 = (view) => view.plugin;
+/** 归档状态指纹（分隔线上入口按钮 vs 已加载）。 */
+function archiveSig(archive) {
+	return archive ? `${archive.entries.length}:${archive.hasMore}:${archive.loading}` : "none";
+}
+
 /** 复制到剪贴板：优先 Clipboard API，受限时退回 execCommand。 */
 async function copyText(text) {
 	try {
@@ -753,12 +788,33 @@ class PiView extends PiViewBase {
 	renderTranscript() {
 		const t = this.transcript;
 		if (!t) return;
-		const view = this.p.view;
+		const p = this.p;
+		const view = p.view;
 		const stick = t.scrollTop + t.clientHeight >= t.scrollHeight - 80; // 用户在底部才跟着滚
+		const top0 = t.scrollTop;
+		const h0 = t.scrollHeight; // 清空前记下：empty() 之后 scrollTop 归零，顶部补内容时要据此把阅读位置顶回去
 		t.empty();
 		if (!view) {
 			t.createDiv({ cls: "pdh-note", text: this.p.conn?.exists ? "等待会话视图…" : "尚未绑定本保管库的会话。" });
 			return;
+		}
+		const archive = archiveValid(p.archive, view) ? p.archive : null; // 会话 / 边界变了 → null（入口按钮回到分隔线上）
+		if (archive && (archive.entries.length || !archive.hasMore)) {
+			const box = t.createDiv({ cls: "pdh-archive" });
+			if (archive.entries.length) {
+				box.createDiv({ cls: "pdh-archive-head", text: `📚 此前的对话 · 已加载 ${archive.entries.length} 条（在模型上下文之外，仅供回看）` });
+				// 条目独立渲染，工具调用与结果在本批内配对
+				const aIndex = new Map();
+				const aCalls = new Map();
+				for (const e of archive.entries) this.indexEntry(e, aIndex, aCalls);
+				const actx = { resultIndex: aIndex, callIndex: aCalls, liveToolByCall: new Map(), ctx: { clock: p.clock, outputSeen: p.outputSeen, now: Date.now() } };
+				const list = box.createDiv({ cls: "pdh-archive-list" });
+				for (const e of archive.entries) list.appendChild(this.renderEntry(e, actx));
+			}
+			const foot = box.createDiv({ cls: "pdh-archive-foot" });
+			if (archive.loading) foot.textContent = "加载中…";
+			else if (archive.hasMore) foot.createEl("button", { cls: "pdh-btn pdh-older", text: "加载更早" }).onclick = () => void p.loadOlder();
+			else foot.textContent = archive.entries.length ? "── 已是最早的对话 ──" : "── 没有更早的对话 ──";
 		}
 		const all = view.entries ?? [];
 		const win = tailWindow(all, this.limit);
@@ -777,23 +833,26 @@ class PiView extends PiViewBase {
 		const ctx = { clock: this.p.clock, outputSeen: this.p.outputSeen, now: Date.now() };
 		const sig = liveSignature(live);
 		const groups = groupRuns(win.items);
+		const lastEpochId = groups.findLast((g) => g.type === "epoch")?.entry.id ?? null; // 最新一道分隔线承载「查看此前的对话」入口
 		if (!groups.length) t.createDiv({ cls: "pdh-note", text: "（暂无对话 · 在下方输入第一条指令）" });
 		for (const g of groups) {
 			const pending = g.entries.some((e) => hasToolCall(e) && (e.model ?? []).some((m) => asBlocks(m.content).some((b) => b.type === "toolCall" && !resultIndex.has(b.id))));
 			const judge = this.p.judges.get(String(g.firstId));
-			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? sig : ""}:${judge?.flags?.length ?? 0}`;
+			const onDivider = g.type === "epoch" && g.firstId === lastEpochId && archiveBoundary(view) !== null; // 归档入口随归档状态变
+			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? sig : ""}:${judge?.flags?.length ?? 0}:${onDivider ? archiveSig(archive) : ""}`;
 			const cached = this.runEls.get(g.firstId);
 			if (cached && cached.sig === gsig) {
 				t.appendChild(cached.el);
 				continue;
 			}
-			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig, judge });
+			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig, judge, archiveEntry: onDivider && !(archive && archive.entries.length) });
 			this.runEls.set(g.firstId, { sig: gsig, el });
 			t.appendChild(el);
 		}
 		if (busy) t.appendChild(this.renderLive(live, { callIndex, liveToolByCall, ctx }));
 		else if (live.runFailure) t.createDiv({ cls: "pdh-note pdh-run-end", text: `上一轮以「${live.runFailure.reason}」结束` });
 		if (stick) t.scrollTop = t.scrollHeight;
+		else if (top0 > 0) t.scrollTop = top0 + (t.scrollHeight - h0); // 顶部补了归档内容：正在阅读的位置不跳走
 	}
 	indexEntry(e, resultIndex, callIndex) {
 		if (e.kind === "pi.tool-result") {
@@ -808,7 +867,12 @@ class PiView extends PiViewBase {
 		const el = document.createElement("div");
 		if (g.type === "epoch") {
 			el.className = "pdh-epoch";
-			el.textContent = `— 上下文已${g.entry.kind === "pi.reset" ? "重置" : "压缩"} —`;
+			el.createSpan({ text: `— 上下文已${g.entry.kind === "pi.reset" ? "重置" : "压缩"} —` });
+			if (ctx.archiveEntry) {
+				// 最新一道分隔线承载「查看此前的对话」（pi-durable 1.5 起完整历史仍在库里；只读回看，不在模型上下文里）
+				if (p0(this).archive?.loading) el.createSpan({ cls: "pdh-note", text: " 加载中…" });
+				else el.createEl("button", { cls: "pdh-btn pdh-older", text: "查看此前的对话", title: "加载这道分隔线之前的对话（只读回看，不在模型上下文里）" }).onclick = () => void p0(this).loadOlder();
+			}
 			return el;
 		}
 		el.className = "pdh-run" + (g.steer ? " steer" : "");
@@ -1013,6 +1077,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.approvals = []; // 本会话的待批（sessionApprovals）
 		this.tasks = {}; // 任务图（待批 → 任务 → 会话 的归属用）
 		this.catalog = null; // 模型目录（GET /api/models，refreshStatus 时刷新）
+		this.archive = null; // 归档区（issue #199）：{ conv, before, entries, hasMore, loading }
 		this.handshake = null;
 		this.prev = { busy: false, failure: null, waiting: 0 }; // 通知的转移检测基线
 		this.notices = []; // 最近的通知（dev.mjs check 用）
@@ -1113,6 +1178,30 @@ class PiDurableHostPlugin extends PiPluginBase {
 		const editor = this.app.workspace.activeEditor?.editor;
 		const sel = editor?.getSelection?.() ?? "";
 		return sel.trim() ? sel : null;
+	}
+
+	/**
+	 * 加载「此前的对话」一页（issue #199）：压缩 / 重置之前的条目，按会话参数读、只读回看。会话或边界变了就从头开始；
+	 * 请求期间边界又变了就丢弃这一页。返回归档状态。
+	 */
+	async loadOlder() {
+		const view = this.view;
+		const boundary = archiveBoundary(view);
+		if (!boundary) return null;
+		if (!archiveValid(this.archive, view)) this.archive = { conv: view.conversation?.id ?? null, before: boundary, entries: [], hasMore: true, loading: false };
+		if (!this.archive.hasMore || this.archive.loading) return this.archive;
+		this.archive = { ...this.archive, loading: true };
+		this.repaint();
+		try {
+			const r = await this.api.get(`/api/entries?before=${archiveNextBefore(this.archive)}&limit=50&session=${encodeURIComponent(this.sessionName)}`);
+			if (!archiveValid(this.archive, view)) return this.archive; // 期间边界变了：丢弃
+			this.archive = mergeArchive(this.archive, r);
+		} catch (error) {
+			this.archive = { ...this.archive, loading: false };
+			new (obsidian.Notice)(`加载更早的对话失败：${error?.message ?? error}`, 6000);
+		}
+		this.repaint();
+		return this.archive;
 	}
 
 	/** 本保管库会话的 agent 配置（模型 / 思考档位 / cwd…）：流在就有最新的；没在按会话读一次。 */
@@ -1548,6 +1637,10 @@ module.exports.DEFAULT_SETTINGS = DEFAULT_SETTINGS;
 module.exports.__internals = {
 	agentModelLabel,
 	ApiError,
+	archiveBoundary,
+	archiveNextBefore,
+	archiveSig,
+	archiveValid,
 	currentModelOption,
 	modelCatalogFrom,
 	modelOptions,
@@ -1575,6 +1668,7 @@ module.exports.__internals = {
 	thinkingAfterModelChange,
 	thinkingOptions,
 	makeApi,
+	mergeArchive,
 	noticeDecision,
 	transitionNotices,
 	normalizeBaseUrl,
