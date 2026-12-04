@@ -7,8 +7,8 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 71 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
-//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、agent 改笔记的 diff 与回滚（临时笔记）、归档分页回看（脚本在 7698 起 SSE 阻断代理）
+//                                                               在真实 Obsidian 里跑 75 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、agent 改笔记的 diff 与回滚（临时笔记）、归档分页回看（用重置造分隔线）、一键启动（会停掉再用插件拉起开发 daemon）（脚本在 7698 起 SSE 阻断代理）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -119,6 +119,7 @@ if (cmd === "install") {
 	const proxyPort = Number(opt("--proxy-port", "7698"));
 	const closeProxy = await startSseBlocker(base, proxyPort);
 	const PROXY = "http://127.0.0.1:" + proxyPort;
+	const REPO = path.resolve(new URL("../../", import.meta.url).pathname); // 仓库根（一键启动的检查用）
 	const c = await connect();
 	const result = await c.evaluate(`(async () => {
 		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -159,7 +160,7 @@ if (cmd === "install") {
 			check("状态栏文案", /Pi：(空闲|运行中|等待审批)/.test(status), status);
 			// 面板往返（issue #178）：在本保管库会话里跑一轮含工具调用的 run（会真的调模型）
 			// 面板视图要现取：打开笔记等操作可能顶替 / 移动叶子（getLeaf(false) 拿的是当前活动叶子）
-			const panel = async () => { let l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; if (!l) { await app.commands.executeCommandById("pi-durable-host:open"); await sleep(400); l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; } l?.view?.renderTranscript?.(); return l?.view; }; // 取到就同步渲染一次：窗口被遮挡时 rAF 不跑
+			const panel = async () => { let l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; if (!l || !l.view?.bindBox) { for (const x of app.workspace.getLeavesOfType("pi-durable-host-panel")) x.detach(); await app.commands.executeCommandById("pi-durable-host:open"); await sleep(600); l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; } l?.view?.renderTranscript?.(); return l?.view; }; // 视图不完整（没 bindBox）就重开 // 取到就同步渲染一次：窗口被遮挡时 rAF 不跑
 			let V = await panel();
 			check("连上按会话的流（SSE）", P.stream?.mode === "sse" && P.view?.conversation?.id != null, JSON.stringify({ mode: P.stream?.mode, state: P.streamState, conv: P.view?.conversation?.id }));
 			const marker = "pdh-panel-" + Date.now();
@@ -526,9 +527,10 @@ if (cmd === "install") {
 			await app.vault.delete(rbNote);
 			// 归档区（issue #199）：先压缩一次造出分隔线 → 「查看此前的对话」→ 分页加载到最早 → 归档区渲染 → 顶部补内容不跳滚动位置
 			const post2 = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
-			await post2("/api/compact", { session: bound.name, instructions: "二期归档检查：把此前的对话压缩成摘要" });
-			let boundary = null;
+			let boundary = I.archiveBoundary(P.view);
+			if (boundary === null) await post2("/api/reset", { session: bound.name, note: "二期归档检查：重置以造出分隔线" }); // 已有分隔线就不动；压缩在短上下文上是空操作，重置一定落分隔线
 			for (let i = 0; i < 300 && !overtime(); i++) {
+				if (boundary !== null) break;
 				await sleep(500);
 				await P.refreshStatus();
 				boundary = I.archiveBoundary(P.view); // 分隔线落账才算压缩完成（compactions 先空后有不靠谱）
@@ -536,7 +538,7 @@ if (cmd === "install") {
 			}
 			V = await panel();
 			V.renderTranscript();
-			check("压缩后视图首条是分隔线 → 出现「查看此前的对话」", boundary !== null && /查看此前的对话/.test(V.transcript.textContent), JSON.stringify({ boundary, first: P.view?.entries?.[0]?.kind }));
+			check("分隔线落账（重置）→ 入口「查看此前的对话」或已加载的归档区", boundary !== null && /查看此前的对话|此前的对话 · 已加载/.test(V.transcript.textContent), JSON.stringify({ boundary, first: P.view?.entries?.[0]?.kind, loaded: P.archive?.entries?.length ?? 0 }));
 			let pages = 0;
 			while (P.archive?.hasMore !== false && pages < 40 && !overtime()) { // 开发会话的历史会越跑越长
 				await P.loadOlder();
@@ -556,6 +558,27 @@ if (cmd === "install") {
 			V.renderTranscript();
 			const grew = V.transcript.scrollHeight - sh0;
 			check("顶部补归档内容时保持阅读位置（用户不在底部）", grew > 0 && Math.abs(V.transcript.scrollTop - top0 - grew) <= 2, JSON.stringify({ top0, top1: V.transcript.scrollTop, grew }));
+			// 一键启动（issue #204）：停掉开发 daemon → 面板显示「启动 daemon」→ 用开发 daemon 的命令启动 → 连上 → 恢复设置
+			const cp = require("child_process");
+			const run = (cmd, args, opts) => new Promise((res) => { let out = ""; const c = cp.spawn(cmd, args, { ...opts }); c.stdout?.on("data", (d) => (out += d)); c.stderr?.on("data", (d) => (out += d)); c.on("error", (e) => res({ error: e.message })); c.on("exit", (code) => res({ code, out: out.trim().slice(-120) })); });
+			const repo = ${JSON.stringify(REPO)};
+			const savedRepo = P.settings.daemonRepo;
+			const savedCmd = P.settings.daemonCommand;
+			P.settings.daemonRepo = repo; // 先设好仓库与命令，再停 daemon——面板才知道能一键启动
+			P.settings.daemonCommand = "PI_DURABLE_DATA_DIR=/tmp/pdh-dev-data node host.js serve 7699 --host 127.0.0.1";
+			const stopped = await run("/bin/zsh", ["-lc", "node scripts/dev-daemon.mjs stop"], { cwd: repo });
+			await sleep(1500);
+			await P.refreshStatus();
+			V = await panel();
+			check("daemon 停掉后：面板显示「启动 daemon」按钮与要执行的命令", P.conn?.reason === "unreachable" && V.bindBox.textContent.includes("启动 daemon") && V.bindBox.textContent.includes("host.js serve 7699"), JSON.stringify({ conn: P.conn, stop: stopped }).slice(0, 200));
+			const started = await P.startDaemon();
+			check("一键启动：daemon 拉起并连上", started.ok === true && P.conn?.ok === true, JSON.stringify(started));
+			for (let i = 0; i < 40; i++) { await sleep(250); if (P.stream?.mode === "sse" && P.streamState === "open") break; } // 等流握手
+			V = await panel();
+			check("连上后面板不再显示启动按钮，流也回来了", !V.bindBox.textContent.includes("启动 daemon") && P.stream && (P.streamState === "open" || P.streamState === "poll-ok" || P.streamState === "reconnecting"), JSON.stringify({ stream: P.stream ? P.stream.mode + "/" + P.streamState : "none" }));
+			check("未填仓库路径 / 托管环境 → 拒绝启动（纯函数）", I.startPlan({ repoPath: "", command: "x" }).reason === "no-repo" && I.startPlan({ hostedBy: "1", repoPath: "/r", command: "x" }).reason === "hosted");
+			P.settings.daemonRepo = savedRepo;
+			P.settings.daemonCommand = savedCmd;
 			P.settings.baseUrl = originalBase; P.reconfigure();
 		}
 		return checks;

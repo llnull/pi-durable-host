@@ -26,7 +26,7 @@ const PLUGIN_ID = "pi-durable-host";
 const VIEW_TYPE = "pi-durable-host-panel";
 const TOKEN_KEY = "pi-durable-host.token"; // localStorage
 const SUPPORTED_PROTO = 2; // 与 lib/server.js 的 SERVER_PROTO 对应
-const DEFAULT_SETTINGS = { baseUrl: "http://127.0.0.1:7600", sessionMode: "vault", sessionName: "", notify: true };
+const DEFAULT_SETTINGS = { baseUrl: "http://127.0.0.1:7600", sessionMode: "vault", sessionName: "", notify: true, daemonRepo: "", daemonCommand: "node host.js serve" };
 
 // ---------------------------------------------------------------------------
 // 纯逻辑（全部经 __internals 导出，供 test/obsidian-plugin.test.js）
@@ -343,6 +343,38 @@ function keyDecision({ key, shiftKey, metaOrCtrl }) {
 function askBody({ content, decision, busy, session }) {
 	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
 }
+// ---------------------------------------------------------------------------
+// daemon 未运行时一键启动（issue #204）：在仓库路径下经登录 shell 执行启动命令（GUI 启动的 Obsidian PATH 往往很短，
+// 登录 shell 才有用户的 node）；detached，不随 Obsidian 退出；托管环境（PI_DURABLE_HOSTED_BY）里拒绝，与 CLI 同规则
+// ---------------------------------------------------------------------------
+
+/** 启动计划：能不能启动（原因）、怎么启动（file / args / cwd）。 */
+function startPlan({ hostedBy, repoPath, command, shell, platform = process.platform }) {
+	if (hostedBy) return { ok: false, reason: "hosted", detail: `当前进程由 host daemon 托管（PI_DURABLE_HOSTED_BY=${hostedBy}），不能从托管环境里再起一个 daemon` };
+	const repo = String(repoPath ?? "").trim();
+	if (!repo) return { ok: false, reason: "no-repo", detail: "还没填 daemon 仓库路径（插件设置 → daemon）" };
+	const cmd = String(command ?? "").trim();
+	if (!cmd) return { ok: false, reason: "no-command", detail: "启动命令是空的（插件设置 → daemon）" };
+	const logFile = `${repo.replace(/[\\/]+$/, "")}/data/plugin-start.log`; // 启动输出落文件：不用管道（销毁管道会让 daemon 之后写 stderr 时 EPIPE 崩溃）
+	const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+	if (platform === "win32") return { ok: true, file: "cmd.exe", args: ["/c", `if not exist "${repo}\\data" mkdir "${repo}\\data" & (${cmd}) >> "${logFile}" 2>&1`], cwd: repo, logFile };
+	return { ok: true, file: shell || "/bin/sh", args: ["-lc", `mkdir -p ${q(repo + "/data")} && (${cmd}) >> ${q(logFile)} 2>&1`], cwd: repo, logFile }; // 子 shell 里跑（不能用 exec：exec 后不能带环境变量前缀）
+}
+/** 日志文件尾巴（启动失败时报错用）。 */
+function logTail(text, max = 400) {
+	const t = String(text ?? "").replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
+	return t.length > max ? "…" + t.slice(-max) : t;
+}
+/** 启动输出 → 错误摘要：最后一个非空行（常见报错都在末尾），压一行、截断。 */
+function startupErrorSummary(output, max = 160) {
+	const lines = String(output ?? "").replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+	const last = lines.at(-1) ?? "";
+	return last.length > max ? last.slice(0, max) + "…" : last;
+}
+/** 启动后的等待：每次探测的间隔与总上限。 */
+const START_WAIT = { intervalMs: 1000, maxMs: 30_000 };
+const START_LOG_FILE = "data/plugin-start.log";
+
 // ---------------------------------------------------------------------------
 // 编辑笔记的 diff 视图与回滚（issue #203）：pi 的 edit 工具结果自带 details.diff（带上下文的 unified diff），直接渲染；
 // 回滚 = 用 Obsidian「文件恢复」核心插件的快照（IndexedDB <appId>-backup / backups / { path, ts, data }，只读访问）
@@ -881,6 +913,15 @@ class PiView extends PiViewBase {
 			);
 		}
 		this.bindBox.empty();
+		if (conn && !conn.ok && conn.reason === "unreachable") {
+			this.bindBox.createDiv({ cls: "pdh-note pdh-error", text: `daemon 不可达：${conn.detail ?? ""}` });
+			if (p.settings.daemonRepo) {
+				this.bindBox.createEl("button", { cls: "pdh-btn mod-cta", text: "启动 daemon" }).onclick = () => void p.startDaemon();
+				this.bindBox.createDiv({ cls: "pdh-note", text: `在 ${p.settings.daemonRepo} 下执行：${p.settings.daemonCommand}` });
+			} else {
+				this.bindBox.createEl("button", { cls: "pdh-btn", text: "填写 daemon 仓库路径以一键启动" }).onclick = () => p.openSettings();
+			}
+		}
 		if (conn?.ok && !conn.exists) {
 			this.bindBox.createEl("button", { cls: "pdh-btn mod-cta", text: `绑定本保管库会话「${p.sessionName}」` }).onclick = () => void p.bindVaultSession();
 			this.bindBox.createDiv({ cls: "pdh-note", text: "绑定后 cwd = 保管库路径；只使用这个会话，与 Web UI 互不影响。" });
@@ -1887,6 +1928,53 @@ class PiDurableHostPlugin extends PiPluginBase {
 		});
 	}
 
+	/**
+	 * 一键启动 daemon（issue #204）：在仓库路径下经登录 shell 执行启动命令，detached 不随 Obsidian 退出；轮询到可达为止；
+	 * 进程早退就把输出尾巴报出来；托管环境里拒绝（与 CLI 的 restart 同规则）。
+	 */
+	async startDaemon() {
+		const plan = startPlan({ hostedBy: process.env.PI_DURABLE_HOSTED_BY, repoPath: this.settings.daemonRepo, command: this.settings.daemonCommand, shell: process.env.SHELL || null });
+		if (!plan.ok) {
+			new (obsidian.Notice)(plan.detail, 6000);
+			return plan;
+		}
+		let child;
+		try {
+			child = require("child_process").spawn(plan.file, plan.args, { cwd: plan.cwd, detached: true, stdio: "ignore" }); // 输出已重定向到日志文件；不持管道
+		} catch (error) {
+			new (obsidian.Notice)(`启动失败：${error?.message ?? error}`, 8000);
+			return { ok: false, reason: "spawn", detail: error?.message ?? String(error) };
+		}
+		child.unref?.(); // 不随 Obsidian 退出
+		let ended = null;
+		child.on("error", (error) => (ended = { error: error?.message ?? String(error) }));
+		child.on("exit", (code, signal) => (ended = { code, signal }));
+		const readLog = () => {
+			try {
+				return logTail(require("fs").readFileSync(plan.logFile, "utf8"));
+			} catch {
+				return "";
+			}
+		};
+		const t0 = Date.now();
+		while (Date.now() - t0 < START_WAIT.maxMs) {
+			await new Promise((r) => setTimeout(r, START_WAIT.intervalMs));
+			if (ended) {
+				const tail = readLog();
+				new (obsidian.Notice)(`daemon 启动失败（${ended.error ?? `退出码 ${ended.code}${ended.signal ? " / " + ended.signal : ""}`}）${tail ? "：" + startupErrorSummary(tail) : ""}\n日志：${plan.logFile}`, 10_000);
+				return { ok: false, reason: "exited", detail: startupErrorSummary(tail), ended };
+			}
+			const info = classifyConnection(await this.api.get("/api/sessions").catch(() => null));
+			if (info.ok) {
+				await this.refreshStatus();
+				new (obsidian.Notice)(`daemon 已启动并连接（pid ${child.pid}）`, 4000);
+				return { ok: true, pid: child.pid, logFile: plan.logFile };
+			}
+		}
+		new (obsidian.Notice)(`daemon 已拉起（pid ${child.pid}）但 ${Math.round(START_WAIT.maxMs / 1000)}s 内没有响应；日志：${plan.logFile}`, 8000);
+		return { ok: false, reason: "timeout", pid: child.pid, detail: startupErrorSummary(readLog()), logFile: plan.logFile };
+	}
+
 	/** 打开保管库内链接（issue #200）：目标可含 #子路径；newLeaf = 新标签页打开（Cmd/Ctrl+点击）。返回是否成功。 */
 	openLink(target, { newLeaf = false } = {}) {
 		try {
@@ -2027,6 +2115,19 @@ class PiSettingTab extends PiSettingTabBase {
 				await this.plugin.saveSettings();
 			}),
 		);
+		containerEl.createEl("h3", { text: "daemon 未运行时一键启动" });
+		new (obsidian.Setting)(containerEl).setName("daemon 仓库路径").setDesc("pi-durable-host 仓库的绝对路径（里面有 host.js）。启动命令在这个目录下执行").addText((text) =>
+			text.setValue(this.plugin.settings.daemonRepo ?? "").setPlaceholder("/path/to/pi-durable-host").onChange(async (v) => {
+				this.plugin.settings.daemonRepo = v.trim();
+				await this.plugin.saveSettings();
+			}),
+		);
+		new (obsidian.Setting)(containerEl).setName("启动命令").setDesc("经登录 shell 执行（所以有你的 PATH，能找到 node）；可带环境变量，例如 PI_DURABLE_DATA_DIR=… node host.js serve 7699。daemon 不可达时面板里有「启动 daemon」按钮").addText((text) =>
+			text.setValue(this.plugin.settings.daemonCommand ?? "node host.js serve").onChange(async (v) => {
+				this.plugin.settings.daemonCommand = v.trim();
+				await this.plugin.saveSettings();
+			}),
+		);
 		new (obsidian.Setting)(containerEl).setName("连接").setDesc("检查 daemon 是否可达、协议是否匹配").addButton((button) =>
 			button.setButtonText("检测").onClick(async () => {
 				const c = await this.plugin.refreshStatus();
@@ -2094,6 +2195,10 @@ module.exports.__internals = {
 	sessionStateUrl,
 	sessionStatus,
 	SSE_RETRY_EVERY,
+	START_WAIT,
+	logTail,
+	startupErrorSummary,
+	startPlan,
 	SessionStream,
 	slugForVault,
 	statusText,
