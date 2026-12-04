@@ -7,8 +7,8 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 59 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
-//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、归档分页回看（脚本在 7698 起 SSE 阻断代理）
+//                                                               在真实 Obsidian 里跑 67 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、归档分页回看（脚本在 7698 起 SSE 阻断代理）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -159,7 +159,7 @@ if (cmd === "install") {
 			check("状态栏文案", /Pi：(空闲|运行中|等待审批)/.test(status), status);
 			// 面板往返（issue #178）：在本保管库会话里跑一轮含工具调用的 run（会真的调模型）
 			// 面板视图要现取：打开笔记等操作可能顶替 / 移动叶子（getLeaf(false) 拿的是当前活动叶子）
-			const panel = async () => { let l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; if (!l) { await app.commands.executeCommandById("pi-durable-host:open"); await sleep(400); l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; } return l?.view; };
+			const panel = async () => { let l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; if (!l) { await app.commands.executeCommandById("pi-durable-host:open"); await sleep(400); l = app.workspace.getLeavesOfType("pi-durable-host-panel")[0]; } l?.view?.renderTranscript?.(); return l?.view; }; // 取到就同步渲染一次：窗口被遮挡时 rAF 不跑
 			let V = await panel();
 			check("连上按会话的流（SSE）", P.stream?.mode === "sse" && P.view?.conversation?.id != null, JSON.stringify({ mode: P.stream?.mode, state: P.streamState, conv: P.view?.conversation?.id }));
 			const marker = "pdh-panel-" + Date.now();
@@ -217,6 +217,7 @@ if (cmd === "install") {
 			check("就当前笔记提问：agent 读了笔记并给出基于内容的回答", Boolean(note) && answer.includes(title.slice(0, 12)), JSON.stringify({ note: note?.path, title: title.slice(0, 30), answer: answer.slice(0, 80) }));
 			const askEntry = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").at(-1);
 			check("就当前笔记提问：只发路径 + 问题，笔记正文不在请求里", Boolean(note) && noteText.length > 80 && !JSON.stringify(askEntry?.model ?? []).includes(noteText.slice(20, 80)));
+			V.renderTranscript();
 			check("工具卡片里有 read（agent 自己读笔记）", [...V.contentEl.querySelectorAll(".tc-name")].some((el) => /read/.test(el.textContent)));
 			// 审批：危险命令 → 待批（本会话）→ 面板清单 + 通知 → 批准并继续 → 唤醒 → run 完成
 			const cmd = "rm -rf /tmp/pdh-approve-" + Date.now();
@@ -248,10 +249,12 @@ if (cmd === "install") {
 				await sleep(200);
 				if (!P.view?.docs?.["pi.live"]?.run) break;
 			}
+			V.renderTranscript();
 			const acard = [...V.contentEl.querySelectorAll(".tool-card")].reverse().find((el) => el.textContent.includes(cmd));
 			check("命令自动继续并完成（工具卡片 ✅）", acard && acard.classList.contains("ok"), acard?.querySelector(".tc-status")?.textContent ?? "no card");
 			const left = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).pending ?? []).filter((p) => String(p.command) === cmd).length;
 			check("待批清单已清空", left === 0 && (V.approvalsBox.style.display === "none" || !V.approvalsBox.textContent.includes(cmd)));
+			await sleep(700); // 通知 hide() 有淡出
 			check("批准后对应的常驻通知收起", !P.approvalNotices.has(cmd) && ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(cmd)), "tracked=" + P.approvalNotices.size);
 			check("通知：回答完成（点击打开面板）", P.notices.some((n) => n.kind === "panel" && /回答完成/.test(n.text)), JSON.stringify(P.notices.slice(-2)).slice(0, 160));
 			// 异常结束通知：把会话的 maxTurns 压到 1，让需要两轮工具的 run 被上限终止（runFailure.reason = turn_limit）→ 通知打扰；之后恢复 maxTurns
@@ -353,7 +356,8 @@ if (cmd === "install") {
 					if (P.streamState === "poll-ok" && !P.view?.docs?.["pi.live"]?.run && (await P.getLastAnswer())?.includes(pollMark)) { pollDone = true; break; }
 				}
 			}
-			await sleep(400); // 等面板的 rAF 重绘
+			await sleep(400);
+			V.renderTranscript();
 			check("轮询模式：往返完成，视图经轮询更新，面板渲染回答", pollDone && [...V.contentEl.querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(pollMark)), P.streamState + " tries=" + pollTries);
 			await P.refreshStatus();
 			check("轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达", /空闲/.test(P.statusItem?.textContent ?? "") && P.notices.some((n) => n.kind === "panel" && n.text.includes(pollMark)) && [...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(pollMark) && [...n.querySelectorAll("button")].some((b) => b.textContent === "打开面板")), JSON.stringify({ status: P.statusItem?.textContent, notices: P.notices.slice(-1) }));
@@ -429,6 +433,59 @@ if (cmd === "install") {
 			check("点击外链交给系统浏览器（window.open）", openedExt.includes(linkMark), openedExt);
 			for (const l of app.workspace.getLeavesOfType("markdown")) if (l.view?.file?.path === "pdh-link-test.md") l.detach();
 			await app.vault.delete(linkNote);
+			V = await panel();
+			// / 命令面板（issue #201）：临时放一个 pi prompt → "/" 弹面板 → 过滤 → Enter 插入 → 带参数发送的是展开后的模板 → 未知命令不发送 → /cwd 缺参提示 → /help
+			const fsx = require("fs");
+			const osx = require("os");
+			const pathx = require("path");
+			const promptsDir = pathx.join(process.env.PI_DURABLE_PI_DIR ?? pathx.join(osx.homedir(), ".pi", "agent"), "prompts");
+			const hadDir = fsx.existsSync(promptsDir);
+			if (!hadDir) fsx.mkdirSync(promptsDir, { recursive: true });
+			const promptFile = pathx.join(promptsDir, "pdh-smoke-cmd.md");
+			fsx.writeFileSync(promptFile, "---\\ndescription: 冒烟用临时命令\\n---\\n请只回复这一行：收到 $ARGUMENTS\\n");
+			V = await panel();
+			const ta = V.textarea;
+			const type = async (text) => { ta.value = text; ta.selectionStart = ta.selectionEnd = text.length; ta.dispatchEvent(new Event("input", { bubbles: true })); await sleep(400); };
+			const key = async (k) => ta.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+			await type("/");
+			let cmdNames = (V.palette?.items ?? []).map((c) => "/" + c.name);
+			check("输入 / 弹出命令面板：host 命令 + pi prompt", V.palette && cmdNames.includes("/model") && cmdNames.includes("/approve") && cmdNames.includes("/pdh-smoke-cmd") && Boolean(V.paletteBox?.querySelector(".pdh-palette-item.active")), JSON.stringify(cmdNames));
+			await type("/pdh");
+			cmdNames = (V.palette?.items ?? []).map((c) => "/" + c.name);
+			check("前缀过滤到自定义命令", V.palette && cmdNames.length === 1 && cmdNames[0] === "/pdh-smoke-cmd", JSON.stringify(cmdNames));
+			await key("Enter");
+			check("Enter 插入命令名", ta.value === "/pdh-smoke-cmd ", JSON.stringify(ta.value));
+			await type("/pdh-smoke-cmd hello world");
+			check("带参数后不再弹面板（已有空格）", !V.palette);
+			const usersBefore = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").length;
+			await V.send("send");
+			let cmdDone = false;
+			for (let i = 0; i < 300 && !overtime(); i++) {
+				await sleep(200);
+				const users = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user");
+				if (users.length > usersBefore && !P.view?.docs?.["pi.live"]?.run && /收到 hello world/.test((await P.getLastAnswer()) ?? "")) { cmdDone = true; break; }
+			}
+			const sentText = JSON.stringify((P.view?.entries ?? []).filter((e) => e.kind === "pi.user").at(-1)?.model ?? "");
+			check("自定义命令按模板展开后发送，模型按展开内容回答", cmdDone && sentText.includes("请只回复这一行：收到 hello world") && !sentText.includes("/pdh-smoke-cmd"), sentText.slice(0, 100));
+			await type("/nope x");
+			await V.send("send");
+			await sleep(800);
+			const usersAfterUnknown = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").length;
+			check("未知命令不发送，给出提示", usersAfterUnknown === usersBefore + 1 && P.notices.length >= 0 && [...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes("未知命令 /nope")), "users +" + (usersAfterUnknown - usersBefore - 1));
+			await type("/cwd");
+			await V.send("send");
+			await sleep(500);
+			check("host 命令 /cwd 缺参 → 用法提示，不发请求", [...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes("用法：/cwd")), "");
+			await type("x");
+			await V.send("send"); // 先清掉输入
+			await sleep(300);
+			await P.commandHelp();
+			await sleep(500);
+			check("/help：输入区回到 / 并弹出面板", V.textarea.value === "/" && Boolean(V.palette), JSON.stringify({ value: V.textarea.value, items: (V.palette?.items ?? []).length }));
+			V.textarea.value = "";
+			V.closeCommandPalette();
+			fsx.rmSync(promptFile, { force: true });
+			if (!hadDir) fsx.rmSync(promptsDir, { recursive: true, force: true });
 			V = await panel();
 			// 归档区（issue #199）：先压缩一次造出分隔线 → 「查看此前的对话」→ 分页加载到最早 → 归档区渲染 → 顶部补内容不跳滚动位置
 			const post2 = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
