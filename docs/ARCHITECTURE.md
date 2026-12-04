@@ -76,6 +76,28 @@ daemon 在槽首次出现时先记 now 兜底，再限时（3s）从 `harness.ge
 慢消费者背压：live 帧单 client 缓冲 >256KB 丢弃，其余帧必达。`GET /api/state?light=1` 只回元数据（1.2KB 级）。
 >4KB 的响应按 `Accept-Encoding: gzip` 即时压缩。
 
+### 会话视图流：插件与 Web UI 并行隔离（issue #185）
+
+Obsidian 插件与 Web UI 是两个并行的界面，只共享 daemon 本身（同一份持久化、模型配置、审批闸门），互不牵连：插件固定用
+自己的会话（保管库 ↔ 会话），**不读也不改 daemon 的「当前会话」**；Web UI 怎么切，插件不受影响；插件怎么提问、绑定，
+Web UI 也不跳。两边不互设跳转入口。
+
+daemon 里「对一个会话的观察」抽象成**流**：watch + transcript 补页 + diff 基线 + 这条流自己的 SSE 客户端 + run 完成
+检测 / 压缩闸门状态。处理器只有一份（`attachFeed` / `handleViewValue`），主流与旁路流共用：
+
+- **主流**（`mainFeed`）：跟随当前会话，Web UI 的客户端都在这里；另驱动 `/api/state` 快照、看门狗、启动一致性检查。
+  它的状态就是原来的模块级变量（`watch` / `lastView` / `lastLiveRun` / `preCompactSnapshot` / `clients`），经
+  getter/setter 适配成与旁路流同形——所以 run 体检、压缩闸门落在流的处理器里，任何被观察的会话都有，不只是当前会话。
+- **旁路流**（`sideFeeds`）：`GET /api/events?session=X` 且 X 不是当前会话时为它建一条。不变量：**同一会话任一时刻只有
+  一条流**——X 成为当前会话时旁路流并入主流（客户端改挂主流，随主流的 `session` / `view` 帧继续），当前会话切走时
+  订阅了别的会话的客户端（`res.piSession`）迁到（新建的）旁路流并重发握手。看门狗对旁路流同样做哑火重建 + 补漏体检；
+  最后一个客户端断开后延时 30s 回收（插件重连很常见）；watch 结束（会话被删等）给客户端发 `stream` 帧（`ended`）并结束
+  响应，`EventSource` 自动重连。`/api/status` 的 `streams` 列出主流客户端数与各旁路流的客户端数。
+- 按会话参数的接口：`GET /api/state?session=X`（一次性挂-读-停，`readView`）、`POST /api/config { session }`、
+  `/api/abort` / `/api/compact` / `/api/reset { session }`、`GET /api/judge/checkups?session=`；体检记录按会话归属，
+  `judge` 帧只发给该会话的流。Web UI 的体检面板只装当前会话的记录、切会话时整份重装——插件的会话产生的体检不会混进
+  Web UI 的健康统计。
+
 ### UI 增量渲染（PR #31）
 
 `runEls` 按 run 首条 entry id 缓存 DOM，`sig`（轮次号/条目数/展开态等指纹）变化才重建该 run；
