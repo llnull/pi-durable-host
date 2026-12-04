@@ -115,8 +115,7 @@ function sessionStateUrl(name, light = true) {
 function sessionStatus({ session, state, pending = [], tasks = {} }) {
 	if (!session) return { exists: false, busy: false, waiting: 0 };
 	const busy = Boolean(state?.docs?.["pi.live"]?.run);
-	const convId = String(session.conversationId);
-	const waiting = pending.filter((p) => p.state === "waiting" && p.taskId !== undefined && String(tasks[String(p.taskId)]?.conversationId ?? "") === convId).length;
+	const waiting = sessionApprovals({ session, pending, tasks }).filter((p) => p.state === "waiting").length;
 	return { exists: true, busy, waiting };
 }
 
@@ -340,6 +339,53 @@ function keyDecision({ key, shiftKey, metaOrCtrl }) {
 function askBody({ content, decision, busy, session }) {
 	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
 }
+// ---------------------------------------------------------------------------
+// 上下文与审批的纯逻辑（issue #179）
+// ---------------------------------------------------------------------------
+
+/** 「就当前笔记提问」的请求文案：只发相对路径 + 问题，agent 自己 read——不把整篇笔记塞进上下文。 */
+function askAboutNote({ path, question }) {
+	const q = String(question ?? "").trim();
+	return `请先用 read 工具阅读笔记 \`${path}\`，然后回答下面的问题（只基于笔记内容，笔记里没有的就直说）：\n\n${q}`;
+}
+/** 「处理选区」的请求文案：选区文本 + 要求；path 只作为出处。选区里有 ``` 时用更长的围栏。 */
+function askAboutSelection({ path, selection, request }) {
+	const sel = String(selection ?? "").replace(/\r\n/g, "\n").trimEnd();
+	const fence = sel.includes("```") ? "````" : "```";
+	const lang = /(?<!\.)\.(md|markdown|mdx)$/i.test(String(path ?? "")) ? "markdown" : "";
+	return `以下是笔记 \`${path}\` 里选中的一段：\n\n${fence}${lang}\n${sel}\n${fence}\n\n要求：${String(request ?? "").trim()}`;
+}
+/** 最后一条最终回答（markdown 原文）：从后往前找第一条「有正文、没有工具调用」的 assistant 条目，不越过上下文边界。没有则 null。 */
+function lastAnswer(view) {
+	const entries = view?.entries ?? [];
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e = entries[i];
+		if (e.head != null) break;
+		if (isFinalAnswer(e)) return textBlocks(e.model?.[0]?.content);
+	}
+	return null;
+}
+/** 回答预览（通知用）：压成一行、截断。 */
+function answerPreview(text, max = 120) {
+	const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+	return flat.length > max ? flat.slice(0, max) + "…" : flat;
+}
+/** 通知决策：哪些事件打扰。finished = run 完成；waiting = 新出现的待批；failed = 非用户主动的结束（aborted / reset 不打扰）。notify 关则一律不打扰。 */
+function noticeDecision({ type, reason, notify }) {
+	if (!notify) return false;
+	if (type === "waiting") return true;
+	if (type === "failed") return Boolean(reason) && reason !== "aborted" && reason !== "reset";
+	return type === "finished";
+}
+/**
+ * 本会话的待批：待批条目的 taskId → 任务图节点的 conversationId → 会话的 conversationId。
+ * 别的会话（如 Web UI 正在用的）的待批与本插件无关——插件与 Web UI 并行隔离。
+ */
+function sessionApprovals({ session, pending = [], tasks = {} }) {
+	if (!session) return [];
+	const convId = String(session.conversationId);
+	return pending.filter((p) => p && p.taskId !== undefined && String(tasks[String(p.taskId)]?.conversationId ?? "") === convId);
+}
 
 // ---------------------------------------------------------------------------
 // 插件
@@ -423,21 +469,68 @@ class SessionStream {
 	}
 }
 
-/** 面板：连接与绑定 + 对话尾部（SSE 驱动）+ 输入区。只看本保管库会话，与 Web UI 并行隔离。 */
+/** 提问 / 处理选区的小对话框（issue #179）：多行输入，Cmd/Ctrl+Enter 或按钮发送。 */
+class PromptModal extends (obsidian ? obsidian.Modal : class {}) {
+	constructor(app, { title, placeholder = "", initial = "", submitText = "发送", onSubmit }) {
+		super(app);
+		Object.assign(this, { title, placeholder, initial, submitText, onSubmit });
+	}
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.addClass("pdh-prompt");
+		contentEl.createEl("h4", { text: this.title });
+		this.input = contentEl.createEl("textarea", { cls: "pdh-input", attr: { rows: 5, placeholder: this.placeholder } });
+		this.input.value = this.initial;
+		const row = contentEl.createDiv({ cls: "pdh-input-row" });
+		row.createEl("button", { cls: "pdh-btn mod-cta", text: this.submitText }).onclick = () => void this.submit();
+		row.createEl("button", { cls: "pdh-btn", text: "取消" }).onclick = () => this.close();
+		this.input.addEventListener("keydown", (ev) => {
+			if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+				ev.preventDefault();
+				void this.submit();
+			}
+		});
+		window.setTimeout(() => {
+			this.input.focus();
+			this.input.setSelectionRange(this.input.value.length, this.input.value.length);
+		}, 50);
+	}
+	async submit() {
+		const value = this.input.value.trim();
+		if (!value) return;
+		this.close();
+		await this.onSubmit(value);
+	}
+}
+
+/** 复制到剪贴板：优先 Clipboard API，受限时退回 execCommand。 */
+async function copyText(text) {
+	try {
+		await navigator.clipboard.writeText(text);
+		return true;
+	} catch {}
+	try {
+		const ta = document.createElement("textarea");
+		ta.value = text;
+		ta.style.position = "fixed";
+		ta.style.opacity = "0";
+		document.body.appendChild(ta);
+		ta.select();
+		const ok = document.execCommand("copy");
+		ta.remove();
+		return ok;
+	} catch {
+		return false;
+	}
+}
+
+/** 面板：连接与绑定 + 待批清单 + 对话尾部（SSE 驱动）+ 输入区。只看本保管库会话，与 Web UI 并行隔离。状态归插件（PiDurableHostPlugin），这里只负责画。 */
 class PiView extends PiViewBase {
 	constructor(leaf, plugin) {
 		super(leaf);
 		this.plugin = plugin;
-		this.view = null; // 最近一帧起的会话视图（{ conversation, docs, entries }）
-		this.clock = { skew: 0, started: {} }; // 工具走秒（见 applyToolClock）
-		this.outputSeen = new Map(); // callId → { len, at, approx }
-		this.judges = new Map(); // runFirstId → 体检记录
 		this.limit = TAIL_LIMIT;
 		this.runEls = new Map(); // firstId → { sig, el }：已完成轮次的 DOM 复用
-		this.stream = null;
-		this.streamKey = "";
-		this.streamState = "idle";
-		this.handshake = null;
 	}
 	getViewType() {
 		return VIEW_TYPE;
@@ -448,20 +541,19 @@ class PiView extends PiViewBase {
 	getIcon() {
 		return "bot";
 	}
-	get session() {
-		return sessionNameFor(this.plugin.app.vault.getName(), this.plugin.settings);
+	get p() {
+		return this.plugin;
 	}
 	async onOpen() {
 		this.render();
 		this.timer = window.setInterval(() => this.tick(), 1000); // 走秒：只改写时长 span
 	}
 	async onClose() {
-		this.stream?.stop();
 		window.clearInterval(this.timer);
 		window.cancelAnimationFrame?.(this.raf);
 	}
 
-	// ---------- 骨架：头部（状态 / 会话 / 绑定）+ 对话区 + 输入区 ----------
+	// ---------- 骨架：头部（状态 / 会话 / 绑定）+ 待批 + 对话区 + 输入区 ----------
 	render() {
 		const el = this.contentEl;
 		el.empty();
@@ -471,105 +563,78 @@ class PiView extends PiViewBase {
 		this.badge = head.createSpan({ cls: "pdh-badge" });
 		this.sub = head.createDiv({ cls: "pdh-sub" });
 		this.bindBox = el.createDiv({ cls: "pdh-bind" });
+		this.approvalsBox = el.createDiv({ cls: "pdh-approvals" });
 		this.transcript = el.createDiv({ cls: "pdh-body pdh-transcript" });
 		this.inputBox = el.createDiv({ cls: "pdh-input-box" });
 		this.renderInput();
-		this._paint = (conn) => this.paint(conn); // refreshStatus() 的回调
-		// 首绘用插件已知的连接状态；还没检测过就现在检测
-		const known = this.plugin.conn ?? { ok: false, reason: "unknown" };
-		this.paint(known);
-		if (known.reason === "unknown") void this.plugin.refreshStatus();
+		this._paint = (conn) => this.paint(conn);
+		this.paint(this.p.conn ?? { ok: false, reason: "unknown" });
 	}
-	/** 头部重绘（refreshStatus 之后调用；也负责按需（重）连流）。 */
+	/** 头部 / 待批 / 输入区重绘（插件 refreshStatus 与流状态变化时调用）。 */
 	paint(conn) {
-		const name = this.session;
-		const live = this.view?.docs?.["pi.live"] ?? {};
+		const p = this.p;
+		const live = p.view?.docs?.["pi.live"] ?? {};
 		const busy = Boolean(live.run);
-		const waiting = Boolean(conn.waiting);
-		this.badge.textContent = !conn.ok ? "未连接" : this.handshake ? "协议不匹配" : waiting ? "等待审批" : busy ? "运行中" : "空闲";
-		this.badge.className = "pdh-badge " + (!conn.ok || this.handshake ? "off" : waiting || busy ? "busy" : "ok");
+		const waiting = Boolean(conn?.waiting);
+		this.badge.textContent = !conn?.ok ? "未连接" : p.handshake ? "协议不匹配" : waiting ? "等待审批" : busy ? "运行中" : conn?.exists ? "空闲" : "未绑定";
+		this.badge.className = "pdh-badge " + (!conn?.ok || p.handshake || !conn?.exists ? "off" : waiting || busy ? "busy" : "ok");
 		this.sub.empty();
-		this.sub.appendText(`daemon ${this.plugin.baseUrl} · 本保管库会话 ${name}${conn.ok && !conn.exists ? "（未绑定）" : ""}`);
-		if (conn.ok && this.streamState !== "open" && this.streamState !== "poll-ok") {
+		this.sub.appendText(`daemon ${p.baseUrl} · 本保管库会话 ${p.sessionName}`);
+		if (conn?.ok && conn.exists && p.streamState !== "open" && p.streamState !== "poll-ok") {
 			this.sub.createEl("br");
 			this.sub.appendText(
 				{
 					idle: "尚未连接流",
 					reconnecting: "流断开，重连中…",
-					poll: `SSE 不可用，改为轮询（${conn.streamDetail ?? ""}）`,
+					poll: `SSE 不可用，改为轮询（${p.streamDetail}）`,
 					"poll-ok": "轮询中（每 5s）",
-					"poll-error": `轮询失败：${conn.streamDetail ?? ""}`,
-				}[this.streamState] ?? this.streamState,
+					"poll-error": `轮询失败：${p.streamDetail}`,
+				}[p.streamState] ?? p.streamState,
 			);
 		}
 		this.bindBox.empty();
-		if (conn.ok && !conn.exists) {
-			this.bindBox.createEl("button", { cls: "pdh-btn mod-cta", text: `绑定本保管库会话「${name}」` }).onclick = () => void this.plugin.bindVaultSession();
+		if (conn?.ok && !conn.exists) {
+			this.bindBox.createEl("button", { cls: "pdh-btn mod-cta", text: `绑定本保管库会话「${p.sessionName}」` }).onclick = () => void p.bindVaultSession();
 			this.bindBox.createDiv({ cls: "pdh-note", text: "绑定后 cwd = 保管库路径；只使用这个会话，与 Web UI 互不影响。" });
-		} else if (this.handshake) {
-			this.bindBox.createDiv({ cls: "pdh-note pdh-error", text: this.handshake });
+		} else if (p.handshake) {
+			this.bindBox.createDiv({ cls: "pdh-note pdh-error", text: p.handshake });
 		}
+		this.renderApprovals();
 		this.updateInput(busy);
-		// 流的键变了（地址 / token / 会话）或还没连：重连
-		const key = `${this.plugin.baseUrl}|${this.plugin.getToken()}|${name}`;
-		if (conn.ok && conn.exists && key !== this.streamKey) this.connect(key);
-		else if (!conn.ok || !conn.exists) {
-			this.stream?.stop();
-			this.stream = null;
-			this.streamKey = "";
-		}
 		this.schedule();
 	}
-	connect(key) {
-		this.stream?.stop();
-		this.streamKey = key;
-		this.view = null;
-		this.runEls.clear();
-		this.handshake = null;
-		this.setStreamState("idle");
-		this.stream = new SessionStream({
-			EventSource: globalThis.EventSource,
-			fetchJson: (path) => this.plugin.api.get(path),
-			baseUrl: this.plugin.baseUrl,
-			token: this.plugin.getToken(),
-			session: this.session,
-			onFrame: (name, data) => this.onFrame(name, data),
-			onState: (state, detail) => {
-				this.streamDetail = detail ?? "";
-				this.setStreamState(state);
-			},
-		});
-		this.stream.start();
-	}
-	setStreamState(state) {
-		this.streamState = state;
-		if (this.plugin.conn?.ok) this.paint({ ...this.plugin.conn, streamDetail: this.streamDetail });
+	/** 插件的帧处理之后：view 帧是结构性重置，缓存的轮次 DOM 作废；其余只需重排一次。 */
+	onPluginFrame(name) {
+		if (name === "view") this.runEls.clear();
+		this.schedule();
 	}
 
-	// ---------- 帧处理 ----------
-	onFrame(name, data) {
-		if (name === "session") {
-			this.handshake = handshakeIssue(data, this.session);
-			this.setStreamState(this.stream?.mode === "poll" ? this.streamState : "open");
+	// ---------- 待批清单（issue #179）：只列本会话的待批命令；批准并继续 = /api/approve（唤醒挂起的调用），拒绝 = /api/approvals/dismiss ----------
+	renderApprovals() {
+		const box = this.approvalsBox;
+		if (!box) return;
+		box.empty();
+		const items = this.p.approvals ?? [];
+		if (!items.length) {
+			box.style.display = "none";
 			return;
 		}
-		if (name === "judge") {
-			if (data?.runFirstId != null) this.judges.set(String(data.runFirstId), data);
-			this.schedule();
-			return;
+		box.style.display = "";
+		box.createDiv({ cls: "pdh-approvals-head", text: `待批命令（本会话 ${items.length} 条）` });
+		for (const item of items) {
+			const waiting = item.state === "waiting";
+			const row = box.createDiv({ cls: "pdh-approval" + (waiting ? " waiting" : "") });
+			const top = row.createDiv({ cls: "pdh-approval-top" });
+			top.createSpan({ cls: "pdh-approval-state", text: { waiting: "⏸ 等待审批", ended: "· 调用已结束", unknown: "· 状态未知", legacy: "· 旧版条目" }[item.state] ?? item.state });
+			if (item.why) top.createSpan({ cls: "pdh-approval-why", text: String(item.why) });
+			row.createEl("pre", { cls: "code pdh-approval-cmd", text: String(item.command ?? "") });
+			const btns = row.createDiv({ cls: "pdh-approval-btns" });
+			btns.createEl("button", { cls: "pdh-btn mod-cta", text: waiting ? "批准并继续" : "批准（加入清单）" }).onclick = () => void this.p.approve(item.command);
+			btns.createEl("button", { cls: "pdh-btn", text: "拒绝" }).onclick = () => void this.p.dismiss(item.command);
 		}
-		if (name === "stream") {
-			// 服务端结束了这条流（会话被删 / watch 结束）：连接随即关闭，EventSource 自动重连
-			if (data?.state === "ended") this.setStreamState("reconnecting");
-			return;
-		}
-		const before = this.view;
-		this.view = applyFrame(this.view, name, data);
-		if (name === "view" || name === "live") applyToolClock(this.clock, data?.toolStarted);
-		if (name === "view" || name === "live") trackOutputSeen(this.outputSeen, this.view?.docs?.["pi.live"]?.tools);
-		if (name === "view") this.runEls.clear(); // 结构性重置：旧 DOM 的 call / result 配对可能过时
-		if (this.view !== before) this.schedule();
 	}
+
+	// ---------- 渲染：只渲染尾部 ----------
 	schedule() {
 		if (this.raf) return;
 		this.raf = window.requestAnimationFrame(() => {
@@ -578,30 +643,27 @@ class PiView extends PiViewBase {
 		});
 	}
 	tick() {
-		const live = this.view?.docs?.["pi.live"];
+		const live = this.p.view?.docs?.["pi.live"];
 		if (!live?.run) return;
-		const ctx = { clock: this.clock, outputSeen: this.outputSeen, now: Date.now() };
 		const byCall = new Map((live.tools ?? []).map((t) => [t.callId, t]));
 		for (const span of this.transcript?.querySelectorAll(".tc-elapsed[data-call]") ?? []) {
 			const t = byCall.get(span.dataset.call);
 			if (!t) continue;
-			const text = elapsedParts(t, t.details?.arguments ?? {}, ctx.clock, ctx.outputSeen, ctx.now).join(" · ");
+			const text = elapsedParts(t, t.details?.arguments ?? {}, this.p.clock, this.p.outputSeen, Date.now()).join(" · ");
 			if (text !== span.textContent) span.textContent = text;
 		}
 	}
-
-	// ---------- 渲染：只渲染尾部 ----------
 	renderTranscript() {
 		const t = this.transcript;
 		if (!t) return;
-		const view = this.view;
+		const view = this.p.view;
 		const stick = t.scrollTop + t.clientHeight >= t.scrollHeight - 80; // 用户在底部才跟着滚
 		t.empty();
 		if (!view) {
-			t.createDiv({ cls: "pdh-note", text: this.plugin.conn?.exists ? "等待会话视图…" : "尚未绑定本保管库的会话。" });
+			t.createDiv({ cls: "pdh-note", text: this.p.conn?.exists ? "等待会话视图…" : "尚未绑定本保管库的会话。" });
 			return;
 		}
-		const all = [...(this.older ?? []), ...(view.entries ?? [])];
+		const all = view.entries ?? [];
 		const win = tailWindow(all, this.limit);
 		if (win.hidden > 0) {
 			t.createEl("button", { cls: "pdh-btn pdh-older", text: `显示更早（还有 ${win.hidden} 条）` }).onclick = () => {
@@ -615,27 +677,25 @@ class PiView extends PiViewBase {
 		const callIndex = new Map();
 		for (const e of win.items) this.indexEntry(e, resultIndex, callIndex);
 		const liveToolByCall = new Map((live.tools ?? []).map((x) => [x.callId, x]));
-		const ctx = { clock: this.clock, outputSeen: this.outputSeen, now: Date.now() };
+		const ctx = { clock: this.p.clock, outputSeen: this.p.outputSeen, now: Date.now() };
 		const sig = liveSignature(live);
 		const groups = groupRuns(win.items);
 		if (!groups.length) t.createDiv({ cls: "pdh-note", text: "（暂无对话 · 在下方输入第一条指令）" });
 		for (const g of groups) {
 			const pending = g.entries.some((e) => hasToolCall(e) && (e.model ?? []).some((m) => asBlocks(m.content).some((b) => b.type === "toolCall" && !resultIndex.has(b.id))));
-			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? sig : ""}:${this.judges.get(String(g.firstId))?.flags?.length ?? 0}`;
+			const judge = this.p.judges.get(String(g.firstId));
+			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? sig : ""}:${judge?.flags?.length ?? 0}`;
 			const cached = this.runEls.get(g.firstId);
 			if (cached && cached.sig === gsig) {
 				t.appendChild(cached.el);
 				continue;
 			}
-			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig });
+			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig, judge });
 			this.runEls.set(g.firstId, { sig: gsig, el });
 			t.appendChild(el);
 		}
-		if (busy) {
-			t.appendChild(this.renderLive(live, { callIndex, liveToolByCall, ctx }));
-		} else if (live.runFailure) {
-			t.createDiv({ cls: "pdh-note pdh-run-end", text: `上一轮以「${live.runFailure.reason}」结束` });
-		}
+		if (busy) t.appendChild(this.renderLive(live, { callIndex, liveToolByCall, ctx }));
+		else if (live.runFailure) t.createDiv({ cls: "pdh-note pdh-run-end", text: `上一轮以「${live.runFailure.reason}」结束` });
 		if (stick) t.scrollTop = t.scrollHeight;
 	}
 	indexEntry(e, resultIndex, callIndex) {
@@ -655,16 +715,15 @@ class PiView extends PiViewBase {
 			return el;
 		}
 		el.className = "pdh-run" + (g.steer ? " steer" : "");
-		const judge = this.judges.get(String(g.firstId));
-		if (g.steer || judge?.flags?.length) {
+		if (g.steer || ctx.judge?.flags?.length) {
 			const meta = el.createDiv({ cls: "pdh-run-meta" });
 			if (g.steer) meta.createSpan({ text: "↳ 转向 / 追加指令" });
-			if (judge?.flags?.length) meta.createSpan({ cls: "pdh-run-flags", text: `⚠ 体检：${judge.flags.join("、")}` });
+			if (ctx.judge?.flags?.length) meta.createSpan({ cls: "pdh-run-flags", text: `⚠ 体检：${ctx.judge.flags.join("、")}` });
 		}
-		for (const e of g.entries) el.appendChild(this.renderEntry(e, g, ctx));
+		for (const e of g.entries) el.appendChild(this.renderEntry(e, ctx));
 		return el;
 	}
-	renderEntry(e, g, ctx) {
+	renderEntry(e, ctx) {
 		const el = document.createElement("div");
 		const kind = e.kind;
 		if (kind === "pi.user") {
@@ -680,12 +739,18 @@ class PiView extends PiViewBase {
 					if (b.type === "text" && b.text?.trim()) this.renderMarkdown(b.text, bubble.createDiv({ cls: "e-body md" }));
 					else if (b.type === "thinking" && b.thinking?.trim()) this.renderThinking(b.thinking, bubble);
 					else if (b.type === "toolCall") {
-						const div = bubble.createDiv();
-						div.innerHTML = toolCardHtml(toolCardModel(b, ctx.resultIndex.get(b.id), ctx.liveToolByCall.get(b.id), ctx.ctx));
+						bubble.createDiv().innerHTML = toolCardHtml(toolCardModel(b, ctx.resultIndex.get(b.id), ctx.liveToolByCall.get(b.id), ctx.ctx));
 					}
 				}
 			}
 			if (!bubble.childElementCount) bubble.createSpan({ cls: "muted", text: "（无内容）" });
+			if (isFinalAnswer(e)) {
+				// 最终回答：复制 / 插入到当前笔记（issue #179）
+				const text = textBlocks(e.model?.[0]?.content);
+				const actions = el.createDiv({ cls: "pdh-actions" });
+				actions.createEl("button", { cls: "pdh-btn", text: "复制" }).onclick = () => void copyText(text);
+				actions.createEl("button", { cls: "pdh-btn", text: "插入到当前笔记" }).onclick = () => this.p.insertAtCursor(text);
+			}
 			return el;
 		}
 		if (kind === "pi.tool-result") {
@@ -724,7 +789,7 @@ class PiView extends PiViewBase {
 				else if (b.type === "thinking" && b.thinking?.trim()) this.renderThinking(b.thinking, bubble);
 				else if (b.type === "toolCall") {
 					genCalls.add(b.id);
-					bubble.createDiv().innerHTML = toolCardHtml(toolCardModel(b, ctx.resultIndex?.get(b.id), liveToolByCall.get(b.id), ctx.ctx));
+					bubble.createDiv().innerHTML = toolCardHtml(toolCardModel(b, undefined, liveToolByCall.get(b.id), ctx.ctx));
 				}
 			}
 		}
@@ -739,7 +804,7 @@ class PiView extends PiViewBase {
 		return el;
 	}
 	renderMarkdown(md, into) {
-		const app = this.plugin.app;
+		const app = this.p.app;
 		try {
 			const r = obsidian.MarkdownRenderer;
 			if (typeof r.render === "function") void r.render(app, md, into, "", this);
@@ -772,9 +837,10 @@ class PiView extends PiViewBase {
 		this.sendBtn.onclick = () => void this.send("send");
 		this.steerBtn = row.createEl("button", { cls: "pdh-btn", text: "转向" });
 		this.steerBtn.onclick = () => void this.send("steer");
-		this.abortBtn = row.createEl("button", { cls: "pdh-btn" });
-		this.abortBtn.textContent = "中止";
+		this.abortBtn = row.createEl("button", { cls: "pdh-btn", text: "中止" });
 		this.abortBtn.onclick = () => void this.abort();
+		this.pathBtn = row.createEl("button", { cls: "pdh-btn", text: "📎 插入当前笔记路径", title: "只插入相对路径；agent 自己读笔记" });
+		this.pathBtn.onclick = () => this.insertPath();
 		this.queueNote = row.createSpan({ cls: "pdh-note" });
 	}
 	updateInput(busy) {
@@ -783,16 +849,29 @@ class PiView extends PiViewBase {
 		this.abortBtn.disabled = !busy;
 		this.sendBtn.textContent = busy ? "排队发送" : "发送";
 	}
+	/** 把当前笔记的相对路径插到输入光标处（issue #179）。 */
+	insertPath() {
+		const file = this.p.activeFile();
+		if (!file) {
+			new (obsidian.Notice)("没有当前笔记");
+			return;
+		}
+		const ta = this.textarea;
+		const start = ta.selectionStart ?? ta.value.length;
+		const end = ta.selectionEnd ?? ta.value.length;
+		const insert = "`" + file.path + "`";
+		ta.value = ta.value.slice(0, start) + insert + ta.value.slice(end);
+		ta.focus();
+		ta.selectionStart = ta.selectionEnd = start + insert.length;
+	}
 	async send(decision) {
 		const content = (this.textarea?.value ?? "").trim();
 		if (!content) return;
-		if (!this.plugin.conn?.exists) await this.plugin.bindVaultSession();
-		await this.plugin.saveActiveFile();
-		const busy = Boolean(this.view?.docs?.["pi.live"]?.run);
-		const body = askBody({ content, decision, busy, session: this.session });
+		const busy = Boolean(this.p.view?.docs?.["pi.live"]?.run);
+		const body = askBody({ content, decision, busy, session: this.p.sessionName });
 		this.textarea.value = "";
 		try {
-			await this.plugin.api.post("/api/ask", body);
+			await this.p.ask(content, { whenBusy: body.whenBusy });
 			if (this.queueNote) {
 				this.queueNote.textContent = !busy ? "" : body.whenBusy === "steer" ? "已转向当前 run" : "已排队：当前 run 结束后执行";
 				window.setTimeout(() => this.queueNote && (this.queueNote.textContent = ""), 4000);
@@ -804,7 +883,7 @@ class PiView extends PiViewBase {
 	}
 	async abort() {
 		try {
-			await this.plugin.api.post("/api/abort", { session: this.session });
+			await this.p.api.post("/api/abort", { session: this.p.sessionName });
 		} catch (error) {
 			new (obsidian.Notice)(`中止失败：${error?.message ?? error}`, 5000);
 		}
@@ -818,12 +897,33 @@ function fmtShort(v) {
 }
 
 class PiPluginBase extends (obsidian ? obsidian.Plugin : class {}) {}
+
+/**
+ * 插件本体。会话视图、流、体检记录、待批清单、通知都归这里（issue #179）：通知要在面板没开时也触发，视图只负责画。
+ * 全程不读也不改 daemon 的「当前会话」——与 Web UI 并行隔离（issue #185 / #187）。
+ */
 class PiDurableHostPlugin extends PiPluginBase {
 	async onload() {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) ?? {});
 		this.baseUrl = normalizeBaseUrl(this.settings.baseUrl);
 		this.api = makeApi({ requestUrl: obsidian.requestUrl, baseUrl: this.baseUrl, getToken: () => this.getToken() });
 		this.conn = { ok: false, reason: "unknown" };
+		// 会话视图与流（issue #178 / #179）
+		this.view = null; // 最近一帧起的会话视图（{ conversation, docs, entries }）
+		this.clock = { skew: 0, started: {} }; // 工具走秒（见 applyToolClock）
+		this.outputSeen = new Map(); // callId → { len, at, approx }
+		this.judges = new Map(); // runFirstId → 体检记录
+		this.approvals = []; // 本会话的待批（sessionApprovals）
+		this.tasks = {}; // 任务图（待批 → 任务 → 会话 的归属用）
+		this.handshake = null;
+		this.prev = { busy: false, failure: null, waiting: 0 }; // 通知的转移检测基线
+		this.notices = []; // 最近的通知（dev.mjs check 用）
+		this.approvalNotices = new Map(); // command → Notice：待批消失（在面板 / 别处批准或拒绝）时收起
+		this.stream = null;
+		this.streamKey = "";
+		this.streamState = "idle";
+		this.streamDetail = "";
+		this.lastPoll = 0;
 
 		this.registerView(VIEW_TYPE, (leaf) => new PiView(leaf, this));
 		this.addRibbonIcon("bot", "Pi Durable Host", () => void this.openPanel());
@@ -833,13 +933,53 @@ class PiDurableHostPlugin extends PiPluginBase {
 
 		this.addCommand({ id: "open", name: "打开 Pi 面板", callback: () => void this.openPanel() });
 		this.addCommand({ id: "bind-session", name: "绑定本保管库的会话", callback: () => void this.bindVaultSession() });
+		// 上下文（issue #179）：只发相对路径 + 问题，agent 自己 read
+		this.addCommand({
+			id: "ask-note",
+			name: "就当前笔记提问…",
+			checkCallback: (checking) => {
+				const file = this.activeFile();
+				if (!file) return false;
+				if (!checking) this.promptNote(file);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "ask-selection",
+			name: "处理选区…",
+			checkCallback: (checking) => {
+				const file = this.activeFile();
+				const selection = this.activeSelection();
+				if (!file || !selection) return false;
+				if (!checking) this.promptSelection(file, selection);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "insert-last-answer",
+			name: "把最后一条回答插入当前笔记",
+			checkCallback: (checking) => {
+				if (!this.app.workspace.activeEditor?.editor) return false;
+				if (!checking) void this.insertLastAnswer();
+				return true;
+			},
+		});
 
 		this.addSettingTab(new PiSettingTab(this.app, this));
-		this.app.workspace.onLayoutReady(() => void this.refreshStatus());
+		this.app.workspace.onLayoutReady(() => {
+			void this.refreshStatus();
+			this.pollTimer = window.setInterval(() => void this.poll(), 5000); // 待批清单没有帧，只能轮询
+		});
 	}
 
 	onunload() {
-		// 不做任何网络操作：卸载 / 重载时 daemon 不受影响
+		// 流随插件停；daemon 不受影响
+		this.stream?.stop();
+		window.clearInterval(this.pollTimer);
+	}
+
+	get sessionName() {
+		return sessionNameFor(this.app.vault.getName(), this.settings);
 	}
 
 	getToken() {
@@ -868,9 +1008,18 @@ class PiDurableHostPlugin extends PiPluginBase {
 		workspace.revealLeaf(leaf);
 	}
 
+	activeFile() {
+		return this.app.workspace.getActiveFile?.() ?? null;
+	}
+	activeSelection() {
+		const editor = this.app.workspace.activeEditor?.editor;
+		const sel = editor?.getSelection?.() ?? "";
+		return sel.trim() ? sel : null;
+	}
+
 	/** 发送前保存当前文件（issue #178：agent 读的是磁盘上的笔记；Obsidian 平时自动保存，这里补一刀）。 */
 	async saveActiveFile() {
-		const file = this.app.workspace.getActiveFile?.();
+		const file = this.activeFile();
 		if (!file) return;
 		try {
 			await this.app.commands.executeCommandById("editor:save-file");
@@ -889,12 +1038,21 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.statusItem.setText(statusText({ connected, busy, waiting }));
 	}
 
+	// ---------- 状态（状态栏 / 面板徽标 / 待批清单）----------
+	/** 轮询节流：运行中或有待批时每 5s，空闲时 15s。 */
+	poll() {
+		const busy = Boolean(this.view?.docs?.["pi.live"]?.run);
+		const gap = busy || this.approvals.length ? 5000 : 15000;
+		if (Date.now() - this.lastPoll < gap) return Promise.resolve(this.conn);
+		return this.refreshStatus();
+	}
 	/**
-	 * 连接检测 + 本保管库会话的状态（状态栏 / 面板徽标；对话面板接入后由按会话的 SSE 驱动）。
-	 * 不读 daemon 的「当前会话」：运行中取会话自己的视图，等待审批只算本会话的待批（见 sessionStatus）。
+	 * 连接检测 + 本保管库会话的状态。不读 daemon 的「当前会话」：运行中取会话自己的视图，等待审批只算本会话的待批
+	 * （待批 → 任务图 → 会话，见 sessionApprovals）。流在时视图以流为准，没在才按会话读一次。
 	 */
 	async refreshStatus() {
-		const name = sessionNameFor(this.app.vault.getName(), this.settings);
+		this.lastPoll = Date.now();
+		const name = this.sessionName;
 		try {
 			const info = classifyConnection(await this.api.get("/api/sessions"));
 			if (!info.ok) {
@@ -904,13 +1062,19 @@ class PiDurableHostPlugin extends PiPluginBase {
 				const session = info.sessions.find((s) => s.name === name) ?? null;
 				let st = { exists: false, busy: false, waiting: 0 };
 				if (session) {
-					// 三个请求并行：会话视图（运行中）、待批清单 + 任务图（只算本会话的待批）
-					const [state, approvals, graph] = await Promise.all([
-						this.api.get(sessionStateUrl(name)).catch(() => null),
+					const [approvals, graph, state] = await Promise.all([
 						this.api.get("/api/approvals").catch(() => ({ pending: [] })),
 						this.api.get("/api/tasks").catch(() => ({ graph: { tasks: {} } })),
+						this.view ? Promise.resolve(null) : this.api.get(sessionStateUrl(name, false)).catch(() => null),
 					]);
-					st = sessionStatus({ session, state, pending: approvals.pending ?? [], tasks: graph?.graph?.tasks ?? {} });
+					if (state?.view && !this.stream) this.view = state.view; // 没有流时用整份视图
+					this.tasks = graph?.graph?.tasks ?? {};
+					const pending = approvals.pending ?? [];
+					this.approvals = sessionApprovals({ session, pending, tasks: this.tasks });
+					st = sessionStatus({ session, state: this.view ? { docs: this.view.docs } : state, pending, tasks: this.tasks });
+				} else {
+					this.approvals = [];
+					this.tasks = {};
 				}
 				this.conn = { ok: true, session: name, exists: st.exists, busy: st.busy, waiting: st.waiting > 0, waitingCount: st.waiting };
 				this.setStatus({ connected: true, busy: st.busy, waiting: st.waiting > 0 });
@@ -919,8 +1083,199 @@ class PiDurableHostPlugin extends PiPluginBase {
 			this.conn = { ok: false, reason: "unreachable", detail: error?.message ?? String(error) };
 			this.setStatus({ connected: false });
 		}
-		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?._paint?.(this.conn);
+		this.ensureStream();
+		this.detectTransitions(); // 新出现的待批 → 通知
+		this.repaint();
 		return this.conn;
+	}
+	repaint() {
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?._paint?.(this.conn);
+	}
+
+	// ---------- 流（issue #185 / #178）：归插件所有 ----------
+	/** 流的键 = 地址 | token | 会话；键变了或还没连 → 连；不可达 / 未绑定 → 停。 */
+	ensureStream() {
+		const key = `${this.baseUrl}|${this.getToken()}|${this.sessionName}`;
+		if (this.conn?.ok && this.conn.exists && key !== this.streamKey) this.connect(key);
+		else if (!this.conn?.ok || !this.conn.exists) {
+			this.stream?.stop();
+			this.stream = null;
+			this.streamKey = "";
+		}
+	}
+	connect(key) {
+		this.stream?.stop();
+		this.streamKey = key;
+		this.view = null;
+		this.handshake = null;
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?.onPluginFrame?.("view"); // 结构性重置
+		this.stream = new SessionStream({
+			EventSource: globalThis.EventSource,
+			fetchJson: (path) => this.api.get(path),
+			baseUrl: this.baseUrl,
+			token: this.getToken(),
+			session: this.sessionName,
+			onFrame: (name, data) => this.onFrame(name, data),
+			onState: (state, detail) => {
+				this.streamDetail = detail ?? "";
+				this.streamState = state;
+				this.repaint();
+			},
+		});
+		this.streamState = "idle";
+		this.stream.start();
+	}
+	onFrame(name, data) {
+		if (name === "session") {
+			this.handshake = handshakeIssue(data, this.sessionName);
+			if (this.stream?.mode === "sse") {
+				this.streamState = "open";
+				this.repaint();
+			}
+			return;
+		}
+		if (name === "judge") {
+			if (data?.runFirstId != null) this.judges.set(String(data.runFirstId), data);
+			this.repaint();
+			return;
+		}
+		if (name === "stream") {
+			// 服务端结束了这条流（会话被删 / watch 结束）：连接随即关闭，EventSource 自动重连
+			if (data?.state === "ended") {
+				this.streamState = "reconnecting";
+				this.repaint();
+			}
+			return;
+		}
+		const before = this.view;
+		this.view = applyFrame(this.view, name, data);
+		if (name === "view" || name === "live") applyToolClock(this.clock, data?.toolStarted);
+		if (name === "view" || name === "live") trackOutputSeen(this.outputSeen, this.view?.docs?.["pi.live"]?.tools);
+		if (this.view === before) return;
+		if (name === "live" || name === "docs") this.syncBusy();
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?.onPluginFrame?.(name);
+	}
+	/** 视图里的 pi.live.run 变化 → 状态栏 / conn.busy，并做通知的转移检测。 */
+	syncBusy() {
+		const busy = Boolean(this.view?.docs?.["pi.live"]?.run);
+		if (this.conn?.ok && this.conn.exists) {
+			this.conn = { ...this.conn, busy };
+			this.setStatus({ connected: true, busy, waiting: this.conn.waiting });
+		}
+		this.detectTransitions();
+	}
+	/** 哪些事件打扰（noticeDecision）：run 完成（回答预览，点击打开面板）、新出现的待批（带批准 / 拒绝）、非用户主动的结束。 */
+	detectTransitions() {
+		const live = this.view?.docs?.["pi.live"] ?? {};
+		const busy = Boolean(live.run);
+		const failure = live.runFailure?.reason ?? null;
+		const waiting = this.approvals.filter((p) => p.state === "waiting").length;
+		const notify = this.settings.notify !== false;
+		if (this.prev.busy && !busy) {
+			if (noticeDecision({ type: "failed", reason: failure, notify })) this.notify(`⚠ 本轮以「${failure}」结束`, "panel");
+			else if (noticeDecision({ type: "finished", notify })) {
+				const answer = lastAnswer(this.view);
+				this.notify(`✅ 回答完成：${answer ? answerPreview(answer) : "（无文本回答）"}`, "panel");
+			}
+		}
+		if (waiting > this.prev.waiting && noticeDecision({ type: "waiting", notify })) {
+			const item = this.approvals.find((p) => p.state === "waiting");
+			this.notify(`⏸ 等待审批：${item?.command ?? ""}`, "approval", item);
+		}
+		this.prev = { busy, failure, waiting };
+		this.syncApprovalNotices();
+	}
+	/** 待批清单里已经没有的命令，它的常驻通知收起——可能是在面板 / Web UI / CLI 批准或拒绝的。 */
+	syncApprovalNotices() {
+		const live = new Set(this.approvals.filter((p) => p.state === "waiting").map((p) => p.command));
+		for (const [command, notice] of [...this.approvalNotices]) {
+			if (live.has(command)) continue;
+			try {
+				notice.hide();
+			} catch {}
+			this.approvalNotices.delete(command);
+		}
+	}
+	notify(text, kind, item) {
+		if (!obsidian.Notice) return null;
+		const n = new obsidian.Notice(text, kind === "approval" ? 0 : 8000);
+		this.notices.push({ text, kind, at: Date.now() });
+		if (kind === "approval" && item) this.approvalNotices.set(item.command, n);
+		if (this.notices.length > 20) this.notices.shift();
+		const el = n.messageEl ?? null;
+		if (kind === "panel" && el) el.onclick = () => void this.openPanel(); // 点击打开面板
+		if (kind === "approval" && el) {
+			el.addClass("pdh-notice-approval");
+			const row = el.createDiv({ cls: "pdh-approval-btns" });
+			row.createEl("button", { cls: "pdh-btn mod-cta", text: "批准并继续" }).onclick = (ev) => {
+				ev.stopPropagation();
+				n.hide();
+				void this.approve(item.command);
+			};
+			row.createEl("button", { cls: "pdh-btn", text: "拒绝" }).onclick = (ev) => {
+				ev.stopPropagation();
+				n.hide();
+				void this.dismiss(item.command);
+			};
+		}
+		return n;
+	}
+
+	// ---------- 审批（issue #179）：批准并继续 = /api/approve（唤醒挂起的调用）；拒绝 = /api/approvals/dismiss ----------
+	async approve(command) {
+		const r = await this.api.post("/api/approve", { command });
+		await this.refreshStatus();
+		return r;
+	}
+	async dismiss(command) {
+		const r = await this.api.post("/api/approvals/dismiss", { command });
+		await this.refreshStatus();
+		return r;
+	}
+
+	// ---------- 提问（issue #178 / #179）----------
+	/** 发到本保管库会话：未绑定先绑定；发送前保存当前文件；忙时 followUp 排队 / steer 转向。 */
+	async ask(content, { whenBusy = "followUp" } = {}) {
+		if (!this.conn?.exists) await this.bindVaultSession();
+		await this.saveActiveFile();
+		return this.api.post("/api/ask", { session: this.sessionName, content, whenBusy });
+	}
+	promptNote(file) {
+		new PromptModal(this.app, {
+			title: `就「${file.path}」提问`,
+			placeholder: "问题…（只发路径 + 问题，agent 自己读笔记）",
+			onSubmit: (question) => this.ask(askAboutNote({ path: file.path, question })).then(() => this.openPanel()),
+		}).open();
+	}
+	promptSelection(file, selection) {
+		new PromptModal(this.app, {
+			title: `处理「${file.path}」的选区`,
+			placeholder: "要求…（选区文本会一起发）",
+			onSubmit: (request) => this.ask(askAboutSelection({ path: file.path, selection, request })).then(() => this.openPanel()),
+		}).open();
+	}
+	/** 最后一条最终回答：流在就有最新的视图；面板没开过则按会话读一次。 */
+	async getLastAnswer() {
+		const v = this.view ?? (await this.api.get(sessionStateUrl(this.sessionName, false)).catch(() => null))?.view ?? null;
+		return lastAnswer(v);
+	}
+	async insertLastAnswer() {
+		const text = await this.getLastAnswer();
+		if (!text) {
+			new (obsidian.Notice)("还没有可插入的回答");
+			return false;
+		}
+		return this.insertAtCursor(text);
+	}
+	/** 插到当前笔记的光标处（issue #179）。 */
+	insertAtCursor(text) {
+		const editor = this.app.workspace.activeEditor?.editor;
+		if (!editor) {
+			new (obsidian.Notice)("没有打开的笔记");
+			return false;
+		}
+		editor.replaceSelection(text + "\n");
+		return true;
 	}
 
 	/**
@@ -929,7 +1284,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 	 */
 	async bindVaultSession() {
 		const vaultPath = this.app.vault.adapter.basePath;
-		const name = sessionNameFor(this.app.vault.getName(), this.settings);
+		const name = this.sessionName;
 		const info = classifyConnection(await this.api.get("/api/sessions"));
 		if (!info.ok) throw new ApiError(info.detail ?? "daemon 不可达", 0);
 		const exists = info.sessions.some((s) => s.name === name);
@@ -1010,7 +1365,10 @@ module.exports.__internals = {
 	ApiError,
 	SESSION_NAME_RE,
 	TAIL_LIMIT,
+	answerPreview,
 	applyFrame,
+	askAboutNote,
+	askAboutSelection,
 	applyToolClock,
 	askBody,
 	asBlocks,
@@ -1024,9 +1382,12 @@ module.exports.__internals = {
 	handshakeIssue,
 	isFinalAnswer,
 	keyDecision,
+	lastAnswer,
 	liveSignature,
 	makeApi,
+	noticeDecision,
 	normalizeBaseUrl,
+	sessionApprovals,
 	sessionNameFor,
 	sessionStateUrl,
 	sessionStatus,

@@ -60,3 +60,20 @@
 .pdh .pdh-input { width: 100%; resize: vertical; min-height: 3.2em; background: var(--background-primary); color: var(--text-normal); border: 1px solid var(--background-modifier-border); border-radius: var(--radius-m); padding: 6px 8px; font-family: var(--font-interface); font-size: var(--font-ui-small); }
 .pdh-input-row { display: flex; gap: 6px; align-items: center; }
 .pdh button:disabled { opacity: 0.5; cursor: default; }
+
+/* 待批清单 / 回答操作 / 提问对话框 / 审批通知（issue #179） */
+.pdh-approvals { margin: 6px 10px 0; border: 1px solid var(--color-orange); border-radius: var(--radius-m); padding: 6px 8px; background: rgba(var(--color-orange-rgb), 0.08); }
+.pdh-approvals-head { font-weight: 600; font-size: var(--font-ui-smaller); margin-bottom: 4px; }
+.pdh-approval { padding: 4px 0; border-top: 1px solid var(--background-modifier-border); }
+.pdh-approval:first-of-type { border-top: 0; }
+.pdh-approval-top { display: flex; gap: 8px; align-items: baseline; font-size: var(--font-ui-smaller); flex-wrap: wrap; }
+.pdh-approval-state { color: var(--color-orange); font-weight: 600; }
+.pdh-approval-why { color: var(--text-muted); }
+.pdh-approval-cmd { max-height: 160px; overflow: auto; }
+.pdh-approval-btns { display: flex; gap: 6px; margin-top: 4px; }
+.pdh-actions { display: flex; gap: 6px; justify-content: flex-end; margin: -2px 0 2px; }
+.pdh .pdh-actions .pdh-btn { font-size: var(--font-ui-smaller); padding: 0 var(--size-4-2); }
+.pdh-prompt { min-width: 360px; }
+.pdh-prompt h4 { margin: 0 0 6px; }
+.pdh-notice-approval .pdh-approval-btns { margin-top: 6px; }
+.pdh-notice-approval .pdh-approval-btns button { margin-right: 6px; }

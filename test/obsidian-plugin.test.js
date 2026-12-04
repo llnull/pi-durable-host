@@ -198,3 +198,32 @@ test("走秒钟：输出最近变长（approx 带 ≥）、bash 上限、skew；
 	assert.equal(I.askBody({ content: "x", decision: "steer", busy: false, session: "s" }).whenBusy, "followUp", "不忙时转向等同发送");
 	assert.equal(I.sessionStateUrl("s", false), "/api/state?session=s");
 });
+
+test("上下文与通知（issue #179）：提问 / 选区文案、最后回答、通知决策、本会话待批", () => {
+	const note = I.askAboutNote({ path: "docs/a.md", question: "  这篇讲了什么？ " });
+	assert.ok(note.includes("`docs/a.md`") && note.includes("read") && note.endsWith("这篇讲了什么？"), note);
+	const sel = I.askAboutSelection({ path: "docs/a.md", selection: "第一行\r\n第二行\n\n", request: "翻译成英文" });
+	assert.ok(sel.includes("`docs/a.md`") && sel.includes("```markdown\n第一行\n第二行\n```") && sel.endsWith("要求：翻译成英文"), sel);
+	assert.ok(I.askAboutSelection({ path: "x.md", selection: "```js\nx\n```", request: "r" }).includes("````markdown"), "选区里有 ``` 时用更长的围栏");
+	const a = (id, t) => ({ id, kind: "pi.assistant", model: [{ content: [{ type: "text", text: t }] }] });
+	const tool = (id) => ({ id, kind: "pi.assistant", model: [{ content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }] }] });
+	assert.equal(I.lastAnswer({ entries: [a(1, "old"), tool(2), a(3, "new")] }), "new");
+	assert.equal(I.lastAnswer({ entries: [a(1, "before"), { id: 2, head: "x", kind: "pi.compaction" }, tool(3)] }), null, "不越过上下文边界，边界后没有回答就是没有");
+	assert.equal(I.lastAnswer({ entries: [a(1, "before"), { id: 2, head: "x", kind: "pi.compaction" }, a(3, "after")] }), "after");
+	assert.equal(I.lastAnswer(null), null);
+	assert.equal(I.answerPreview("a  b\n\nc"), "a b c");
+	assert.equal(I.answerPreview("x".repeat(200)).length, 121);
+	assert.equal(I.noticeDecision({ type: "finished", notify: true }), true);
+	assert.equal(I.noticeDecision({ type: "finished", notify: false }), false, "通知关了一律不打扰");
+	assert.equal(I.noticeDecision({ type: "waiting", notify: true }), true);
+	assert.equal(I.noticeDecision({ type: "failed", reason: "aborted", notify: true }), false, "用户主动的中止不打扰");
+	assert.equal(I.noticeDecision({ type: "failed", reason: "reset", notify: true }), false);
+	assert.equal(I.noticeDecision({ type: "failed", reason: "empty-answer", notify: true }), true);
+	assert.equal(I.noticeDecision({ type: "failed", reason: null, notify: true }), false);
+	const session = { name: "s", conversationId: 77 };
+	const pending = [{ command: "rm -rf a", taskId: 10, state: "waiting" }, { command: "rm -rf b", taskId: 11, state: "waiting" }, { command: "old", state: "legacy" }];
+	const tasks = { 10: { conversationId: 77 }, 11: { conversationId: 5 } };
+	assert.deepEqual(I.sessionApprovals({ session, pending, tasks }).map((p) => p.command), ["rm -rf a"], "只算本会话的待批");
+	assert.deepEqual(I.sessionApprovals({ session: null, pending, tasks }), []);
+	assert.equal(I.sessionStatus({ session, state: null, pending, tasks }).waiting, 1);
+});
