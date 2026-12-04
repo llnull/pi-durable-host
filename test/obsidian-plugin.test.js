@@ -398,3 +398,40 @@ test("回答里的链接分类（issue #200）：internal-link 用 data-href（�
 	assert.equal(I.classifyLink(null), null);
 	assert.equal(I.classifyLink("a"), null);
 });
+
+test("/ 命令面板（issue #201）：参数拆分与模板展开（与 Web UI 同义）、光标处命令前缀、候选过滤、发送时解析", () => {
+	assert.deepEqual(I.parseCommandArgs('a "b c" d\'e\''), ["a", "b c", "de"]);
+	assert.deepEqual(I.parseCommandArgs("  x   y "), ["x", "y"]);
+	assert.deepEqual(I.parseCommandArgs(""), []);
+	assert.equal(I.substituteArgs("回复 $ARGUMENTS 的事", ["a", "b"]), "回复 a b 的事");
+	assert.equal(I.substituteArgs("第一 $1 第二 $2 缺 $3", ["一"]), "第一 一 第二  缺 ");
+	assert.equal(I.substituteArgs("全部 $@ 切片 ${@:2}", ["a", "b", "c"]), "全部 a b c 切片 b c");
+	assert.equal(I.substituteArgs("默认 ${1:-x} 和 ${ARGUMENTS:-y}", []), "默认 x 和 y");
+	assert.equal(I.substituteArgs("${@:2:1}", ["a", "b", "c"]), "b");
+	assert.equal(I.substituteArgs("无占位 $ARGUMENTSX $10", ["a"]), "无占位 aX ", "与 Web UI 的正则逐字相同：$ARGUMENTS 后紧跟的字符不算占位符的一部分");
+	assert.deepEqual(I.commandPrefix("/mo", 3), { start: 0, end: 3, token: "mo" });
+	assert.equal(I.commandPrefix("hello /mo", 9), null, "命令只在行首识别（与 Web UI 同义）");
+	assert.equal(I.commandPrefix("/model x", 9), null, "已有空格：不再匹配");
+	assert.equal(I.commandPrefix("a/b", 3), null);
+	assert.equal(I.commandPrefix("", 0), null);
+	assert.equal(I.commandPrefix("/", 1)?.token, "", "刚敲入斜杠：空 token");
+	assert.equal(I.commandPrefix("第一行\n/c", 6).start, 4, "多行：以光标所在行计");
+	const cmds = [
+		{ kind: "custom", name: "review", body: "审阅 $1", description: "审阅", source: "user" },
+		{ kind: "host", name: "model", description: "切换模型" },
+		{ kind: "host", name: "approve", description: "批准" },
+		{ kind: "custom", name: "summarize", body: "总结 $ARGUMENTS", description: "总结" },
+	];
+	assert.deepEqual(I.commandCandidates("", cmds).map((c) => c.name), ["approve", "model", "review", "summarize"], "空 token 全列：host 在前");
+	assert.deepEqual(I.commandCandidates("m", cmds).map((c) => c.name), ["model", "summarize"], "前缀或包含");
+	assert.deepEqual(I.commandCandidates("zzz", cmds), []);
+	assert.deepEqual(I.resolveCommand("/model", cmds), { kind: "host", name: "model", args: "", command: cmds[1] });
+	assert.deepEqual(I.resolveCommand("/approve rm -rf x", cmds), { kind: "host", name: "approve", args: "rm -rf x", command: cmds[2] });
+	const r = I.resolveCommand("/review 这篇笔记", cmds);
+	assert.equal(r.kind, "custom");
+	assert.equal(r.content, "审阅 这篇笔记");
+	assert.equal(I.resolveCommand("/summarize", cmds).content, "总结");
+	assert.equal(I.resolveCommand("/nope x", cmds).kind, "unknown");
+	assert.equal(I.resolveCommand("普通 /model 文本", cmds).kind, "plain");
+	assert.equal(I.resolveCommand("  普通提问\n", cmds).content, "  普通提问\n", "原文发送，不改写");
+});

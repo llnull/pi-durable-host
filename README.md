@@ -124,6 +124,9 @@ sidecar 调参（`data/host.json` 的 `judge.sidecar` 段）：`probeTimeoutMs`�
 - **审批只看本会话**：待批条目按所属任务 → 会话归属，别的会话（比如 Web UI 正在用的）的待批不会出现在这里
 - **归档回看**：压缩 / 重置之前的对话，置顶一行「查看此前的对话」分页加载（`/api/entries?before=`），显示为只读归档区（标明不在模型上下文里），
   顶部补内容时保持阅读位置
+- **输入区 `/` 命令面板**：host 命令（`/model` `/cwd` `/instructions` `/approve` `/help`，全部只作用于本保管库会话）+ pi prompts
+  （`~/.pi/agent/prompts/*.md` 与项目 `.pi/prompts`，参数语义与 pi CLI 同源：`$1` `$ARGUMENTS` `${1:-默认}`）；↑↓ 选、Enter/Tab 插入、Esc 关；
+  不认识的命令不发送
 - **回答里的链接**：`[[内部链接]]` / 笔记链接点击即打开（Cmd/Ctrl+点击新标签页，`#子路径` 可用），外链交给系统浏览器；不改变 agent 的输出
 - **设置里切换模型 / 思考档位**：目录来自 daemon（复用本机 pi 配置，按 provider 分组），只改本保管库会话，不影响 Web UI 和其他会话；
   换模型时当前档位不被支持就切到新模型的最高档。面板头部显示当前模型与档位

@@ -341,6 +341,77 @@ function askBody({ content, decision, busy, session }) {
 	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
 }
 // ---------------------------------------------------------------------------
+// 输入区 / 命令面板（issue #201）：host 命令 + pi prompts（GET /api/commands，同名去重），参数语义与 pi CLI / Web UI 同源
+// （substituteArgs：$1 / $ARGUMENTS / $@ / ${1:-默认} / ${@:起:长}）。host 命令全部按会话参数走，不碰 daemon 的当前会话
+// ---------------------------------------------------------------------------
+
+/** shell 风格拆参数（引号成对、空白分隔）。 */
+function parseCommandArgs(str) {
+	const args = [];
+	let cur = "";
+	let q = null;
+	for (const ch of String(str ?? "")) {
+		if (q) {
+			if (ch === q) q = null;
+			else cur += ch;
+		} else if (ch === '"' || ch === "'") q = ch;
+		else if (/\s/.test(ch)) {
+			if (cur) {
+				args.push(cur);
+				cur = "";
+			}
+		} else cur += ch;
+	}
+	if (cur) args.push(cur);
+	return args;
+}
+/** 模板展开：与 lib/ui.html 的 substituteArgs 逐字相同。 */
+function substituteArgs(content, args) {
+	const all = args.join(" ");
+	return String(content ?? "").replace(/\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)/g, (_m, defT, defV, slStart, slLen, simple) => {
+		if (defT) {
+			const v = defT === "@" || defT === "ARGUMENTS" ? all : args[parseInt(defT, 10) - 1];
+			return v || defV;
+		}
+		if (slStart) {
+			let start = parseInt(slStart, 10) - 1;
+			if (start < 0) start = 0;
+			if (slLen) return args.slice(start, start + parseInt(slLen, 10)).join(" ");
+			return args.slice(start).join(" ");
+		}
+		if (simple === "ARGUMENTS" || simple === "@") return all;
+		return args[parseInt(simple, 10) - 1] ?? "";
+	});
+}
+/** 光标处的命令前缀：光标所在行从行首到光标是 "/xxx"（不含空格）→ { start, end, token }；否则 null。 */
+function commandPrefix(text, caret) {
+	const t = String(text ?? "");
+	const c = Math.max(0, Math.min(Number(caret) || 0, t.length));
+	const lineStart = t.lastIndexOf("\n", c - 1) + 1;
+	const m = /^\/([^\s/]*)$/.exec(t.slice(lineStart, c));
+	return m ? { start: lineStart, end: c, token: m[1] } : null;
+}
+/** 面板候选：按 token 前缀 / 包含过滤（空 token 全列）；host 命令在前，其余按名排序。 */
+function commandCandidates(token, commands) {
+	const q = String(token ?? "").toLowerCase();
+	return (commands ?? [])
+		.filter((c) => c && typeof c.name === "string" && (!q || c.name.toLowerCase().startsWith(q) || c.name.toLowerCase().includes(q)))
+		.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "host" ? -1 : 1));
+}
+/** 发送时解析："/name args" → host 命令 / 自定义模板展开；不认识的命令不发送；其余原文。 */
+function resolveCommand(text, commands) {
+	const raw = String(text ?? "");
+	const m = /^\/([^\s/]+)(?:[\s\n]+([\s\S]*))?$/.exec(raw.trim());
+	if (!m) return { kind: "plain", content: raw };
+	const name = m[1];
+	const args = (m[2] ?? "").trim();
+	const command = (commands ?? []).find((c) => c.name === name);
+	if (!command) return { kind: "unknown", name, content: raw };
+	if (command.kind === "host") return { kind: "host", name, args, command };
+	return { kind: "custom", name, args, command, content: substituteArgs(command.body, parseCommandArgs(args)).trim() };
+}
+
+// ---------------------------------------------------------------------------
 // 回答里的链接（issue #200）：MarkdownRenderer 把 [[wikilink]] / [文字](笔记) 渲染成 a.internal-link（data-href = 目标，可含 #子路径），
 // 外链成 a.external-link。只在助手的 markdown 里生效，不改变 agent 的输出、也不替它解析路径
 // ---------------------------------------------------------------------------
@@ -1012,12 +1083,10 @@ class PiView extends PiViewBase {
 		box.empty();
 		const ta = box.createEl("textarea", { cls: "pdh-input", attr: { rows: 3, placeholder: "输入指令…  Enter 发送 · Shift+Enter 换行 · Cmd/Ctrl+Enter 转向" } });
 		this.textarea = ta;
-		ta.addEventListener("keydown", (ev) => {
-			const d = keyDecision({ key: ev.key, shiftKey: ev.shiftKey, metaOrCtrl: ev.metaKey || ev.ctrlKey });
-			if (d === "none" || d === "newline") return;
-			ev.preventDefault();
-			void this.send(d);
-		});
+		ta.addEventListener("keydown", (ev) => this.onInputKeydown(ev));
+		ta.addEventListener("input", () => this.updateCommandPalette());
+		ta.addEventListener("click", () => this.updateCommandPalette());
+		ta.addEventListener("blur", () => window.setTimeout(() => this.closeCommandPalette(), 150));
 		const row = box.createDiv({ cls: "pdh-input-row" });
 		this.sendBtn = row.createEl("button", { cls: "pdh-btn mod-cta", text: "发送" });
 		this.sendBtn.onclick = () => void this.send("send");
@@ -1050,9 +1119,132 @@ class PiView extends PiViewBase {
 		ta.focus();
 		ta.selectionStart = ta.selectionEnd = start + insert.length;
 	}
+	// ---------- / 命令面板（issue #201）：当前行是 "/xxx"（无空格）时弹候选；↑↓ 选、Enter/Tab 插入、Esc 关 ----------
+	onInputKeydown(ev) {
+		if (this.palette) {
+			if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+				ev.preventDefault();
+				this.movePalette(ev.key === "ArrowDown" ? 1 : -1);
+				return;
+			}
+			if (ev.key === "Enter" || ev.key === "Tab") {
+				ev.preventDefault();
+				this.choosePalette();
+				return;
+			}
+			if (ev.key === "Escape") {
+				ev.preventDefault();
+				this.closeCommandPalette();
+				return;
+			}
+		}
+		const d = keyDecision({ key: ev.key, shiftKey: ev.shiftKey, metaOrCtrl: ev.metaKey || ev.ctrlKey });
+		if (d === "none" || d === "newline") return;
+		ev.preventDefault();
+		void this.send(d);
+	}
+	async updateCommandPalette() {
+		const ta = this.textarea;
+		if (!ta) return;
+		const pre = commandPrefix(ta.value, ta.selectionStart ?? ta.value.length);
+		if (!pre) {
+			this.closeCommandPalette();
+			return;
+		}
+		await this.p.loadCustomCommands();
+		const items = commandCandidates(pre.token, this.p.allCommands());
+		this.openCommandPaletteItems(pre, items);
+	}
+	/** 把输入区填成 text 并弹出面板（/help 用）。 */
+	openCommandPalette(text) {
+		const ta = this.textarea;
+		if (!ta) return;
+		if (text !== undefined) {
+			ta.value = text;
+			ta.focus();
+			ta.selectionStart = ta.selectionEnd = text.length;
+		}
+		void this.updateCommandPalette();
+	}
+	openCommandPaletteItems(pre, items) {
+		let box = this.paletteBox;
+		if (!box) {
+			box = this.inputBox.createDiv({ cls: "pdh-palette" });
+			this.paletteBox = box;
+		}
+		this.palette = { pre, items, active: Math.max(0, items.findIndex((c) => c.name.startsWith(pre.token))) };
+		box.empty();
+		if (!items.length) {
+			box.createDiv({ cls: "pdh-palette-item muted", text: pre.token ? `没有匹配「${pre.token}」的命令` : "没有命令（自定义命令放在 ~/.pi/agent/prompts/*.md）" });
+		}
+		for (const c of items) {
+			const row = box.createDiv({ cls: "pdh-palette-item" });
+			row.createSpan({ cls: "pdh-palette-name", text: `/${c.name}${c.arg ? ` ${c.arg}` : c.argumentHint ? ` ${c.argumentHint}` : ""}` });
+			row.createSpan({ cls: "pdh-palette-desc", text: c.description ?? "" });
+			if (c.source) row.createSpan({ cls: "pdh-palette-src", text: c.source });
+			row.addEventListener("mousedown", (ev) => {
+				ev.preventDefault();
+				this.palette.active = items.indexOf(c);
+				this.choosePalette();
+			});
+		}
+		this.paintPalette();
+	}
+	movePalette(delta) {
+		if (!this.palette?.items.length) return;
+		const n = this.palette.items.length;
+		this.palette.active = (this.palette.active + delta + n) % n;
+		this.paintPalette();
+	}
+	paintPalette() {
+		if (!this.paletteBox || !this.palette) return;
+		[...this.paletteBox.children].forEach((el, i) => el.toggleClass?.("active", i === this.palette.active));
+	}
+	choosePalette() {
+		const pal = this.palette;
+		const ta = this.textarea;
+		const c = pal?.items[pal.active];
+		if (!c || !ta) {
+			this.closeCommandPalette();
+			return;
+		}
+		const insert = `/${c.name} `;
+		const start = pal.pre.start;
+		const end = pal.pre.end;
+		ta.value = ta.value.slice(0, start) + insert + ta.value.slice(end);
+		ta.focus();
+		ta.selectionStart = ta.selectionEnd = start + insert.length;
+		this.closeCommandPalette();
+	}
+	closeCommandPalette() {
+		this.palette = null;
+		this.paletteBox?.remove();
+		this.paletteBox = null;
+	}
 	async send(decision) {
-		const content = (this.textarea?.value ?? "").trim();
-		if (!content) return;
+		const raw = (this.textarea?.value ?? "").trim();
+		if (!raw) return;
+		// 命令（issue #201）：host 命令就地执行；自定义命令按模板展开后发送；不认识的命令不发送
+		const resolved = resolveCommand(raw, this.p.allCommands());
+		if (resolved.kind === "unknown") {
+			new (obsidian.Notice)(`未知命令 /${resolved.name}（输入 / 查看可用命令）`, 4000);
+			return;
+		}
+		if (resolved.kind === "host") {
+			this.textarea.value = "";
+			try {
+				const said = await this.p.execHostCommand(resolved.command, resolved.args);
+				if (said) new (obsidian.Notice)(said, 3000);
+			} catch (error) {
+				new (obsidian.Notice)(`/${resolved.name} 失败：${error?.message ?? error}`, 6000);
+			}
+			return;
+		}
+		const content = resolved.kind === "custom" ? resolved.content : raw;
+		if (!content) {
+			new (obsidian.Notice)("命令展开后是空的", 3000);
+			return;
+		}
 		const busy = Boolean(this.p.view?.docs?.["pi.live"]?.run);
 		const body = askBody({ content, decision, busy, session: this.p.sessionName });
 		this.textarea.value = "";
@@ -1063,7 +1255,7 @@ class PiView extends PiViewBase {
 				window.setTimeout(() => this.queueNote && (this.queueNote.textContent = ""), 4000);
 			}
 		} catch (error) {
-			this.textarea.value = content;
+			this.textarea.value = raw; // 失败退回原始输入（命令不展开）
 			new (obsidian.Notice)(`发送失败：${error?.message ?? error}`, 5000);
 		}
 	}
@@ -1103,6 +1295,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.tasks = {}; // 任务图（待批 → 任务 → 会话 的归属用）
 		this.catalog = null; // 模型目录（GET /api/models，refreshStatus 时刷新）
 		this.archive = null; // 归档区（issue #199）：{ conv, before, entries, hasMore, loading }
+		this.customCommands = []; // pi prompts（GET /api/commands），打开面板时刷新
 		this.handshake = null;
 		this.prev = { busy: false, failure: null, waiting: 0 }; // 通知的转移检测基线
 		this.notices = []; // 最近的通知（dev.mjs check 用）
@@ -1514,6 +1707,47 @@ class PiDurableHostPlugin extends PiPluginBase {
 		}
 		return this.insertAtCursor(text);
 	}
+	/** host 命令（issue #201）：全部按会话参数走（cwd / instructions / approve），不碰 daemon 的当前会话。 */
+	hostCommands() {
+		const P = this;
+		return [
+			{ kind: "host", name: "model", description: "切换模型 / 思考档位（打开插件设置）", exec: async () => { this.openSettings(); return "已打开设置"; } },
+			{ kind: "host", name: "cwd", arg: "<path>", description: "修改本保管库会话的工作目录", exec: async (a) => { if (!a) throw new ApiError("用法：/cwd <path>", 0); await P.api.post("/api/config", { session: P.sessionName, cwd: a }); return `cwd → ${a}`; } },
+			{ kind: "host", name: "instructions", arg: "<text>", description: "设置本保管库会话的指令", exec: async (a) => { if (!a) throw new ApiError("用法：/instructions <text>", 0); await P.api.post("/api/config", { session: P.sessionName, instructions: a }); return "instructions 已更新"; } },
+			{ kind: "host", name: "approve", arg: "[command]", description: "批准待审批命令（不带参数 = 批准本会话全部待批）", exec: async (a) => {
+				if (a) { await P.approve(a); return `已批准：${a}`; }
+				const items = P.approvals.filter((p) => p.state === "waiting");
+				for (const it of items) await P.approve(it.command);
+				return items.length ? `已批准 ${items.length} 项` : "没有待审批项";
+			} },
+			{ kind: "host", name: "help", description: "再次打开命令面板", exec: async () => { P.commandHelp(); return ""; } },
+		];
+	}
+	allCommands() {
+		return [...this.hostCommands(), ...this.customCommands.map((c) => ({ ...c, kind: "custom" }))];
+	}
+	async loadCustomCommands() {
+		try {
+			this.customCommands = (await this.api.get("/api/commands"))?.commands ?? [];
+		} catch {
+			this.customCommands = []; // 旧 daemon 无此端点：只影响自定义命令
+		}
+		return this.customCommands;
+	}
+	openSettings() {
+		const setting = this.app.setting;
+		setting.open();
+		setting.openTabById(PLUGIN_ID);
+	}
+	/** /help：把输入区填成 "/" 并弹出面板（视图在时）。 */
+	commandHelp() {
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?.openCommandPalette?.("/");
+	}
+	/** 执行 host 命令；结果文字给通知，异常抛出。 */
+	async execHostCommand(command, args) {
+		return command.exec(String(args ?? "").trim());
+	}
+
 	/** 打开保管库内链接（issue #200）：目标可含 #子路径；newLeaf = 新标签页打开（Cmd/Ctrl+点击）。返回是否成功。 */
 	openLink(target, { newLeaf = false } = {}) {
 		try {
@@ -1676,6 +1910,8 @@ module.exports.__internals = {
 	archiveNextBefore,
 	archiveValid,
 	classifyLink,
+	commandCandidates,
+	commandPrefix,
 	currentModelOption,
 	modelCatalogFrom,
 	modelOptions,
@@ -1704,7 +1940,10 @@ module.exports.__internals = {
 	thinkingOptions,
 	makeApi,
 	mergeArchive,
+	parseCommandArgs,
 	noticeDecision,
+	resolveCommand,
+	substituteArgs,
 	transitionNotices,
 	normalizeBaseUrl,
 	sessionApprovals,

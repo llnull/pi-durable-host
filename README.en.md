@@ -125,6 +125,9 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
 - **Archive lookup**: the conversation before a compaction / reset divider loads page by page from a pinned "show earlier
   conversation" row (`/api/entries?before=`), shown as a read-only archive (marked as outside the model context); the reading
   position is kept when content is prepended
+- **`/` command palette in the input**: host commands (`/model` `/cwd` `/instructions` `/approve` `/help`, all scoped to this
+  vault's session) + pi prompts (`~/.pi/agent/prompts/*.md` and the project's `.pi/prompts`; argument semantics as in the pi CLI:
+  `$1` `$ARGUMENTS` `${1:-default}`); ↑↓ to pick, Enter/Tab to insert, Esc to close; unknown commands are not sent
 - **Links in answers**: `[[wikilinks]]` / note links open on click (Cmd/Ctrl+click in a new tab, `#subpath` works), external links
   go to the system browser; the agent's output is never rewritten
 - **Switch model / thinking level in settings**: the catalog comes from the daemon (your local pi config, grouped by provider);
