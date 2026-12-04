@@ -157,8 +157,9 @@ node host.js config                              # 重置存储的 cwd/model 为
 ### 命名会话
 
 每个会话名对应一个独立持久 conversation（`data/sessions.json`）；`default` 即 root conversation（id 1），
-历史数据无缝兼容。daemon 的 UI/API/SSE 全部跟随「当前会话」，切换即时生效；
-`ask --session <name>` 可直接对非当前会话提问（delete 只解除映射，conversation 数据保留）。
+历史数据无缝兼容。daemon 的 Web UI 与不带 `session` 的 API / SSE 跟随「当前会话」，切换即时生效；带 `session` 参数的接口
+（`/api/state` / `config` / `abort` / `compact` / `reset`、`GET /api/events?session=`）只看、只改指定会话，不碰当前会话——
+Obsidian 插件就靠这个与 Web UI 并行隔离（#185）。`ask --session <name>` 可直接对非当前会话提问（delete 只解除映射，conversation 数据保留）。
 
 ### 忙时输入（whenBusy）
 

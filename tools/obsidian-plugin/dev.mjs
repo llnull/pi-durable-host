@@ -71,7 +71,8 @@ const CHECKS = `(() => {
 	const out = { loaded: Boolean(P), vault: app.vault.getName(), basePath: app.vault.adapter.basePath };
 	if (!P) return out;
 	out.statusItem = [...document.querySelectorAll(".status-bar-item-inner, .status-bar-item")].some((el) => /Pi：/.test(el.textContent));
-	out.commands = ["open", "open-web-ui", "bind-session"].filter((c) => Boolean(app.commands.commands["pi-durable-host:" + c]));
+	out.commands = ["open", "bind-session"].filter((c) => Boolean(app.commands.commands["pi-durable-host:" + c]));
+	out.hasWebUiCommand = Boolean(app.commands.commands["pi-durable-host:open-web-ui"]);
 	out.settings = { baseUrl: P.settings.baseUrl, sessionMode: P.settings.sessionMode };
 	return out;
 })()`;
@@ -117,8 +118,9 @@ if (cmd === "install") {
 		const P = app.plugins.plugins["pi-durable-host"];
 		if (P) {
 			check("状态栏条目", info.statusItem);
-			check("三条命令已注册", info.commands.length === 3, info.commands.join(","));
-			// 指向开发 daemon
+			check("两条命令已注册，没有「在 Web UI 中打开」（插件与 Web UI 并行隔离）", info.commands.length === 2 && !info.hasWebUiCommand, info.commands.join(","));
+			// 指向开发 daemon（结束时还原）
+			const originalBase = P.settings.baseUrl;
 			P.settings.baseUrl = ${JSON.stringify(base)}; P.reconfigure();
 			const conn = await P.refreshStatus();
 			check("连接 daemon（协议匹配）", conn.ok, JSON.stringify(conn));
@@ -127,17 +129,21 @@ if (cmd === "install") {
 			const leaves = app.workspace.getLeavesOfType("pi-durable-host-panel");
 			check("面板可打开", leaves.length === 1, "leaves=" + leaves.length);
 			const text = leaves[0]?.view?.contentEl?.innerText ?? "";
-			check("面板显示 daemon 地址与当前会话", /daemon /.test(text) && /当前会话/.test(text), text.replace(/\\s+/g, " ").slice(0, 160));
+			check("面板显示 daemon 地址与本保管库会话，无 Web UI 入口", /daemon /.test(text) && /本保管库会话/.test(text) && !/Web UI 中打开/.test(text), text.replace(/\\s+/g, " ").slice(0, 160));
+			const before = await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json();
 			const bound = await P.bindVaultSession();
 			const sessions = await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json();
-			const light = await (await fetch(${JSON.stringify(base)} + "/api/state?light=1")).json();
-			check("保管库会话已创建并成为当前会话", sessions.sessions.some((s) => s.name === bound.name) && sessions.current === bound.name, bound.name);
+			const light = await (await fetch(${JSON.stringify(base)} + "/api/state?session=" + encodeURIComponent(bound.name) + "&light=1")).json();
+			check("保管库会话已存在", sessions.sessions.some((s) => s.name === bound.name), bound.name);
+			check("绑定 / 刷新状态不改变 daemon 的当前会话", sessions.current === before.current, before.current + " → " + sessions.current);
 			check("会话 cwd = 保管库路径", light.docs?.["pi.agent"]?.cwd === app.vault.adapter.basePath, light.docs?.["pi.agent"]?.cwd);
+			check("状态反映本保管库会话（exists）", P.conn?.exists === true && P.conn?.session === bound.name, JSON.stringify(P.conn));
 			const again = await P.bindVaultSession();
 			check("重复绑定幂等（不再创建 / 改 cwd）", again.name === bound.name);
 			const status = P.statusItem?.textContent ?? "";
 			check("状态栏文案", /Pi：(空闲|运行中|等待审批)/.test(status), status);
 			for (const leaf of app.workspace.getLeavesOfType("pi-durable-host-panel")) leaf.detach();
+			P.settings.baseUrl = originalBase; P.reconfigure();
 		}
 		return checks;
 	})()`);

@@ -7,8 +7,8 @@
  *
  * 设计决定（与 docs/ARCHITECTURE.md 一致）：
  *   - 不含 agent 逻辑、不碰数据库、不复制模型配置：持久会话、工具、审批闸门、体检、可观测全部继承 host。
- *   - 共用 daemon 的「当前会话」：host 的 UI / SSE / 审批 / 体检都围绕「当前会话」，插件在用户操作时把
- *     本保管库的会话设为当前（两个入口同看一个会话，与两个浏览器标签页一致）。
+ *   - 与 Web UI 并行隔离：插件固定使用本保管库的会话，**不读也不改 daemon 的「当前会话」**，两边不互设跳转入口；
+ *     host 提供按会话订阅的流与按会话参数的接口（issue #185）。两者只共享 daemon 本身：持久会话、工具、审批闸门、体检。
  *   - REST 走 Obsidian 的 requestUrl（主进程，不受 CORS 限制）；SSE 走 EventSource（daemon 已对
  *     app://obsidian.md 放行跨域）。
  *   - token 存 localStorage：data.json 在保管库里，可能被同步出去。
@@ -59,20 +59,14 @@ function sessionNameFor(vaultName, settings) {
 }
 
 /**
- * 保管库↔会话绑定的步骤（纯函数）：
- *   不存在 → 创建（host 的 new 默认即切换为当前）；存在但不是当前 → 切换；
- *   新建的会话 cwd 是 host 默认工作区、或已有会话的 cwd 与保管库不一致 → 设置 cwd。
- * cwd 仅在该会话已是当前会话时可知（GET /api/state?light=1 的 pi.agent），所以已有会话先切换再读——
- * 调用方在 switch 之后补一次读取再决定 setCwd；这里的 steps 已把顺序排好。
+ * 保管库↔会话绑定的步骤（纯函数）。插件与 Web UI 并行隔离：全程不读也不改 daemon 的「当前会话」——
+ *   不存在 → 创建（switch:false）+ 设 cwd；存在但 cwd 未知 → 按会话读 cwd、再按需设置；cwd 已知且不一致 → 设置。
+ * 调用方按顺序执行；readCwd 之后由调用方补上 cwd 再决定 setCwdIfChanged。
  */
-function bindSteps({ exists, current, cwd, vaultPath, name }) {
-	const steps = [];
-	if (!exists) steps.push({ op: "create", name });
-	else if (current !== name) steps.push({ op: "switch", name });
-	if (!exists) steps.push({ op: "setCwd", cwd: vaultPath });
-	else if (cwd === undefined) steps.push({ op: "readCwd" }, { op: "setCwdIfChanged", cwd: vaultPath });
-	else if (cwd !== vaultPath) steps.push({ op: "setCwd", cwd: vaultPath });
-	return steps;
+function bindSteps({ exists, cwd, vaultPath, name }) {
+	if (!exists) return [{ op: "create", name }, { op: "setCwd", cwd: vaultPath }];
+	if (cwd === undefined) return [{ op: "readCwd" }, { op: "setCwdIfChanged", cwd: vaultPath }];
+	return cwd !== vaultPath ? [{ op: "setCwd", cwd: vaultPath }] : [];
 }
 
 class ApiError extends Error {
@@ -108,9 +102,30 @@ function makeApi({ requestUrl, baseUrl, getToken }) {
 	return { get: (path) => call("GET", path), post: (path, body = {}) => call("POST", path, body) };
 }
 
-/** SSE 地址：EventSource 不能带自定义头，token 走查询参数（daemon 支持 ?token=）。 */
-function eventsUrl(baseUrl, token) {
-	return baseUrl + "/api/events" + (token ? "?token=" + encodeURIComponent(token) : "");
+/** 按会话读取的轻量状态地址（issue #185）。 */
+function sessionStateUrl(name) {
+	return `/api/state?session=${encodeURIComponent(name)}&light=1`;
+}
+
+/**
+ * 本保管库会话的状态（纯函数）：运行中 = 会话视图的 pi.live.run；「等待审批」只算**本会话**的待批——
+ * 待批条目的 taskId → 任务图节点的 conversationId → 会话的 conversationId。别的会话（如 Web UI 正在用的）
+ * 的待批与本插件无关。session 为 null（未绑定）时 exists=false。
+ */
+function sessionStatus({ session, state, pending = [], tasks = {} }) {
+	if (!session) return { exists: false, busy: false, waiting: 0 };
+	const busy = Boolean(state?.docs?.["pi.live"]?.run);
+	const convId = String(session.conversationId);
+	const waiting = pending.filter((p) => p.state === "waiting" && p.taskId !== undefined && String(tasks[String(p.taskId)]?.conversationId ?? "") === convId).length;
+	return { exists: true, busy, waiting };
+}
+
+/** SSE 地址：按会话订阅（issue #185；与 Web UI 并行隔离）；EventSource 不能带自定义头，token 走查询参数（daemon 支持 ?token=）。 */
+function eventsUrl(baseUrl, token, session) {
+	const q = [];
+	if (session) q.push("session=" + encodeURIComponent(session));
+	if (token) q.push("token=" + encodeURIComponent(token));
+	return baseUrl + "/api/events" + (q.length ? "?" + q.join("&") : "");
 }
 
 /** 连接检测的结论：协议不一致 / 不可达 / 正常。 */
@@ -155,7 +170,7 @@ class PiView extends PiViewBase {
 	async onClose() {
 		// nothing to clean up yet（对话面板在后续版本接入）
 	}
-	/** 面板 = 连接与绑定（骨架版）：状态、当前会话、绑定 / 切换按钮、Web UI 入口。 */
+	/** 面板 = 连接与绑定（骨架版）：状态徽标、本保管库会话、绑定按钮。没有 Web UI 入口——两者并行隔离。 */
 	render(info) {
 		const el = this.contentEl;
 		el.empty();
@@ -166,17 +181,16 @@ class PiView extends PiViewBase {
 		const head = el.createDiv({ cls: "pdh-head" });
 		head.createSpan({ cls: "pdh-title", text: "Pi Durable Host" });
 		const badge = head.createSpan({ cls: "pdh-badge" });
-		head.createEl("button", { cls: "pdh-btn", text: "在 Web UI 中打开" }).onclick = () => p.openWebUi();
 		const sub = head.createDiv({ cls: "pdh-sub" });
 		const body = el.createDiv({ cls: "pdh-body" });
 		const paint = (conn) => {
-			badge.textContent = conn.ok ? (conn.busy ? "运行中" : "空闲") : "未连接";
-			badge.className = "pdh-badge " + (conn.ok ? (conn.busy ? "busy" : "ok") : "off");
+			badge.textContent = conn.ok ? (conn.waiting ? "等待审批" : conn.busy ? "运行中" : "空闲") : "未连接";
+			badge.className = "pdh-badge " + (conn.ok ? (conn.waiting || conn.busy ? "busy" : "ok") : "off");
 			sub.empty();
 			sub.appendText(`daemon ${p.baseUrl}`);
 			if (conn.ok) {
 				sub.createEl("br");
-				sub.appendText(`当前会话 ${conn.current} · 本保管库会话 ${name}`);
+				sub.appendText(`本保管库会话 ${name}${conn.exists ? "" : "（未绑定）"}`);
 			}
 			body.empty();
 			if (!conn.ok) {
@@ -185,12 +199,10 @@ class PiView extends PiViewBase {
 				body.createDiv({ cls: "pdh-note" }).appendText("在仓库目录运行 node host.js serve（默认 http://127.0.0.1:7600），或在插件设置里改地址。");
 				return;
 			}
-			if (conn.current !== name) {
-				body.createDiv({ cls: "pdh-note", text: `daemon 现在看着会话「${conn.current}」（可能是 Web UI 切过去的）。` });
-				body.createEl("button", { cls: "pdh-btn mod-cta", text: `绑定 / 切到「${name}」` }).onclick = () => p.bindVaultSession();
-			} else {
-				body.createDiv({ cls: "pdh-note", text: `已绑定本保管库（cwd = ${p.app.vault.adapter.basePath}）。对话面板见下一版。` });
+			if (!conn.exists) {
+				body.createEl("button", { cls: "pdh-btn mod-cta", text: `绑定本保管库会话「${name}」` }).onclick = () => void p.bindVaultSession();
 			}
+			body.createDiv({ cls: "pdh-note", text: `${conn.exists ? `已绑定（cwd = ${p.app.vault.adapter.basePath}）` : "绑定后 cwd = 保管库路径"}。本插件只使用会话 ${name}，与 Web UI 互不影响。对话面板见下一版。` });
 		};
 		this._paint = paint;
 		// 首绘用插件已知的连接状态（此前面板未打开时 refreshStatus 已经检测过）；还没检测过就现在检测
@@ -215,8 +227,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.statusItem.onClick?.(() => void this.openPanel()); // 状态栏条目：Obsidian 1.5+ 支持 onClick
 
 		this.addCommand({ id: "open", name: "打开 Pi 面板", callback: () => void this.openPanel() });
-		this.addCommand({ id: "open-web-ui", name: "在 Web UI 中打开", callback: () => this.openWebUi() });
-		this.addCommand({ id: "bind-session", name: "绑定 / 切到本保管库的会话", callback: () => void this.bindVaultSession() });
+		this.addCommand({ id: "bind-session", name: "绑定本保管库的会话", callback: () => void this.bindVaultSession() });
 
 		this.addSettingTab(new PiSettingTab(this.app, this));
 		this.app.workspace.onLayoutReady(() => void this.refreshStatus());
@@ -252,10 +263,6 @@ class PiDurableHostPlugin extends PiPluginBase {
 		workspace.revealLeaf(leaf);
 	}
 
-	openWebUi() {
-		window.open(this.baseUrl + "/", "_blank");
-	}
-
 	/** 重新应用设置（设置面板改了地址 / token 后调用）。 */
 	reconfigure() {
 		this.baseUrl = normalizeBaseUrl(this.settings.baseUrl);
@@ -268,18 +275,31 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.statusItem.setText(statusText({ connected, busy, waiting }));
 	}
 
-	/** 连接检测 + 状态栏刷新（骨架版：轮询；对话面板接入后由 SSE 驱动）。 */
+	/**
+	 * 连接检测 + 本保管库会话的状态（状态栏 / 面板徽标；对话面板接入后由按会话的 SSE 驱动）。
+	 * 不读 daemon 的「当前会话」：运行中取会话自己的视图，等待审批只算本会话的待批（见 sessionStatus）。
+	 */
 	async refreshStatus() {
+		const name = sessionNameFor(this.app.vault.getName(), this.settings);
 		try {
 			const info = classifyConnection(await this.api.get("/api/sessions"));
 			if (!info.ok) {
 				this.conn = info;
 				this.setStatus({ connected: false });
 			} else {
-				const [status, approvals] = await Promise.all([this.api.get("/api/status"), this.api.get("/api/approvals").catch(() => ({ pending: [] }))]);
-				const waiting = (approvals.pending ?? []).some((p) => p.state === "waiting");
-				this.conn = { ok: true, current: info.current, busy: Boolean(status.busy), waiting };
-				this.setStatus({ connected: true, busy: Boolean(status.busy), waiting });
+				const session = info.sessions.find((s) => s.name === name) ?? null;
+				let st = { exists: false, busy: false, waiting: 0 };
+				if (session) {
+					// 三个请求并行：会话视图（运行中）、待批清单 + 任务图（只算本会话的待批）
+					const [state, approvals, graph] = await Promise.all([
+						this.api.get(sessionStateUrl(name)).catch(() => null),
+						this.api.get("/api/approvals").catch(() => ({ pending: [] })),
+						this.api.get("/api/tasks").catch(() => ({ graph: { tasks: {} } })),
+					]);
+					st = sessionStatus({ session, state, pending: approvals.pending ?? [], tasks: graph?.graph?.tasks ?? {} });
+				}
+				this.conn = { ok: true, session: name, exists: st.exists, busy: st.busy, waiting: st.waiting > 0, waitingCount: st.waiting };
+				this.setStatus({ connected: true, busy: st.busy, waiting: st.waiting > 0 });
 			}
 		} catch (error) {
 			this.conn = { ok: false, reason: "unreachable", detail: error?.message ?? String(error) };
@@ -290,8 +310,8 @@ class PiDurableHostPlugin extends PiPluginBase {
 	}
 
 	/**
-	 * 保管库↔会话绑定：不存在则创建（即切换）、不是当前则切换、cwd 与保管库不一致则设置。
-	 * 这是显式的用户动作——会把 daemon 的「当前会话」切到本保管库（Web UI 同时跟随）。
+	 * 保管库↔会话绑定：不存在则创建（不切换当前会话）、cwd 与保管库不一致则按会话设置。
+	 * 全程不改变 daemon 的「当前会话」——插件与 Web UI 并行隔离（issue #185 / #187）。
 	 */
 	async bindVaultSession() {
 		const vaultPath = this.app.vault.adapter.basePath;
@@ -299,14 +319,13 @@ class PiDurableHostPlugin extends PiPluginBase {
 		const info = classifyConnection(await this.api.get("/api/sessions"));
 		if (!info.ok) throw new ApiError(info.detail ?? "daemon 不可达", 0);
 		const exists = info.sessions.some((s) => s.name === name);
-		let cwd;
-		if (exists && info.current === name) cwd = (await this.api.get("/api/state?light=1")).docs?.["pi.agent"]?.cwd;
-		for (const step of bindSteps({ exists, current: info.current, cwd, vaultPath, name })) {
-			if (step.op === "create") await this.api.post("/api/sessions", { action: "new", name });
-			else if (step.op === "switch") await this.api.post("/api/sessions", { action: "switch", name });
-			else if (step.op === "readCwd") cwd = (await this.api.get("/api/state?light=1")).docs?.["pi.agent"]?.cwd;
+		const readCwd = async () => (await this.api.get(sessionStateUrl(name)).catch(() => null))?.docs?.["pi.agent"]?.cwd;
+		let cwd = exists ? await readCwd() : undefined;
+		for (const step of bindSteps({ exists, cwd, vaultPath, name })) {
+			if (step.op === "create") await this.api.post("/api/sessions", { action: "new", name, switch: false });
+			else if (step.op === "readCwd") cwd = await readCwd();
 			else if (step.op === "setCwd" || step.op === "setCwdIfChanged") {
-				if (step.op === "setCwd" || cwd !== step.cwd) await this.api.post("/api/config", { cwd: step.cwd });
+				if (step.op === "setCwd" || cwd !== step.cwd) await this.api.post("/api/config", { session: name, cwd: step.cwd });
 			}
 		}
 		await this.refreshStatus();
@@ -361,7 +380,7 @@ class PiSettingTab extends PiSettingTabBase {
 		new (obsidian.Setting(containerEl)).setName("连接").setDesc("检查 daemon 是否可达、协议是否匹配").addButton((button) =>
 			button.setButtonText("检测").onClick(async () => {
 				const c = await this.plugin.refreshStatus();
-				new (obsidian.Notice)(c.ok ? `已连接：当前会话 ${c.current}` : `未连接：${c.detail ?? c.reason}`, 4000);
+				new (obsidian.Notice)(c.ok ? `已连接：本保管库会话 ${c.session}${c.exists ? "" : "（未绑定）"}` : `未连接：${c.detail ?? c.reason}`, 4000);
 			}),
 		);
 	}
@@ -373,4 +392,4 @@ module.exports.VIEW_TYPE = VIEW_TYPE;
 module.exports.SUPPORTED_PROTO = SUPPORTED_PROTO;
 module.exports.DEFAULT_SETTINGS = DEFAULT_SETTINGS;
 /** 纯逻辑：测试与工具脚本用。 */
-module.exports.__internals = { ApiError, SESSION_NAME_RE, bindSteps, classifyConnection, eventsUrl, makeApi, normalizeBaseUrl, sessionNameFor, slugForVault, statusText };
+module.exports.__internals = { ApiError, SESSION_NAME_RE, bindSteps, classifyConnection, eventsUrl, makeApi, normalizeBaseUrl, sessionNameFor, sessionStateUrl, sessionStatus, slugForVault, statusText };
