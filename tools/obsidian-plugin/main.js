@@ -341,6 +341,24 @@ function askBody({ content, decision, busy, session }) {
 	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
 }
 // ---------------------------------------------------------------------------
+// 回答里的链接（issue #200）：MarkdownRenderer 把 [[wikilink]] / [文字](笔记) 渲染成 a.internal-link（data-href = 目标，可含 #子路径），
+// 外链成 a.external-link。只在助手的 markdown 里生效，不改变 agent 的输出、也不替它解析路径
+// ---------------------------------------------------------------------------
+
+/** 渲染后的 <a> 分类：internal（保管库内链接）/ external（http(s)）/ other（其余有 href 的）/ null（不是链接）。 */
+function classifyLink(anchor) {
+	if (!anchor || typeof anchor !== "object" || String(anchor.tagName ?? "").toUpperCase() !== "A") return null; // 只认 <a>
+	const cls = String(anchor.className ?? "");
+	const getAttr = (name) => (typeof anchor.getAttribute === "function" ? anchor.getAttribute(name) : anchor.attributes?.[name] ?? null);
+	const dataHref = anchor.dataset?.href ?? null;
+	if (/\binternal-link\b/.test(cls)) return { kind: "internal", target: String(dataHref ?? getAttr("href") ?? "") };
+	const href = String(getAttr("href") ?? dataHref ?? "");
+	if (/\bexternal-link\b/.test(cls) || /^https?:\/\//i.test(href)) return { kind: "external", target: href };
+	if (String(anchor.tagName ?? "").toUpperCase() === "A" && href) return { kind: "other", target: href };
+	return null;
+}
+
+// ---------------------------------------------------------------------------
 // 归档区的纯逻辑（issue #199）：压缩 / 重置之前的对话，用 /api/entries?before= 分页回看（只读，不在模型上下文里）。
 // 边界 = 视图首条（分隔线 / head marker）的 id；会话或边界变了归档作废；与 Web UI 的归档区同义
 // ---------------------------------------------------------------------------
@@ -627,12 +645,6 @@ class PromptModal extends (obsidian ? obsidian.Modal : class {}) {
 	}
 }
 
-const p0 = (view) => view.plugin;
-/** 归档状态指纹（分隔线上入口按钮 vs 已加载）。 */
-function archiveSig(archive) {
-	return archive ? `${archive.entries.length}:${archive.hasMore}:${archive.loading}` : "none";
-}
-
 /** 复制到剪贴板：优先 Clipboard API，受限时退回 execCommand。 */
 async function copyText(text) {
 	try {
@@ -695,6 +707,7 @@ class PiView extends PiViewBase {
 		this.bindBox = el.createDiv({ cls: "pdh-bind" });
 		this.approvalsBox = el.createDiv({ cls: "pdh-approvals" });
 		this.transcript = el.createDiv({ cls: "pdh-body pdh-transcript" });
+		this.transcript.addEventListener("click", (ev) => this.onTranscriptClick(ev)); // 回答里的链接（issue #200）
 		this.inputBox = el.createDiv({ cls: "pdh-input-box" });
 		this.renderInput();
 		this._paint = (conn) => this.paint(conn);
@@ -735,7 +748,18 @@ class PiView extends PiViewBase {
 		this.updateInput(busy);
 		this.schedule();
 	}
-	/** 插件的帧处理之后：view 帧是结构性重置，缓存的轮次 DOM 作废；其余只需重排一次。 */
+	/** 对话区里的链接点击（委托）：保管库内链接 → openLinkText（Cmd/Ctrl+点击新标签页）；外链 → 系统浏览器；其余带 href 的按外链处理。 */
+	onTranscriptClick(ev) {
+		const anchor = ev.target?.closest?.("a");
+		const link = classifyLink(anchor);
+		if (!link) return;
+		ev.preventDefault();
+		ev.stopPropagation();
+		if (link.kind === "internal") this.p.openLink(link.target, { newLeaf: ev.metaKey || ev.ctrlKey });
+		else window.open(link.target, "_blank");
+	}
+
+	/** 插件帧处理之后：view 帧是结构性重置，缓存的轮次 DOM 作废；其余只需重排一次。 */
 	onPluginFrame(name) {
 		if (name === "view") this.runEls.clear();
 		this.schedule();
@@ -798,7 +822,15 @@ class PiView extends PiViewBase {
 			t.createDiv({ cls: "pdh-note", text: this.p.conn?.exists ? "等待会话视图…" : "尚未绑定本保管库的会话。" });
 			return;
 		}
-		const archive = archiveValid(p.archive, view) ? p.archive : null; // 会话 / 边界变了 → null（入口按钮回到分隔线上）
+		const archive = archiveValid(p.archive, view) ? p.archive : null; // 会话 / 边界变了 → null
+		if (archiveBoundary(view) !== null && !(archive && archive.entries.length)) {
+			// 入口固定置顶：分隔线本身可能在尾部窗口之外（压缩保留近段、之后又跑了多轮）
+			const row = t.createDiv({ cls: "pdh-epoch pdh-epoch-top" });
+			row.createSpan({ text: "— 上下文已压缩 · 之前的对话 " });
+			if (archive?.loading) row.createSpan({ cls: "pdh-note", text: "加载中… " });
+			else row.createEl("button", { cls: "pdh-btn pdh-older", text: "查看此前的对话", title: "加载分隔线之前的对话（只读回看，不在模型上下文里）" }).onclick = () => void p.loadOlder();
+			row.createSpan({ text: " —" });
+		}
 		if (archive && (archive.entries.length || !archive.hasMore)) {
 			const box = t.createDiv({ cls: "pdh-archive" });
 			if (archive.entries.length) {
@@ -833,19 +865,17 @@ class PiView extends PiViewBase {
 		const ctx = { clock: this.p.clock, outputSeen: this.p.outputSeen, now: Date.now() };
 		const sig = liveSignature(live);
 		const groups = groupRuns(win.items);
-		const lastEpochId = groups.findLast((g) => g.type === "epoch")?.entry.id ?? null; // 最新一道分隔线承载「查看此前的对话」入口
 		if (!groups.length) t.createDiv({ cls: "pdh-note", text: "（暂无对话 · 在下方输入第一条指令）" });
 		for (const g of groups) {
 			const pending = g.entries.some((e) => hasToolCall(e) && (e.model ?? []).some((m) => asBlocks(m.content).some((b) => b.type === "toolCall" && !resultIndex.has(b.id))));
 			const judge = this.p.judges.get(String(g.firstId));
-			const onDivider = g.type === "epoch" && g.firstId === lastEpochId && archiveBoundary(view) !== null; // 归档入口随归档状态变
-			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? sig : ""}:${judge?.flags?.length ?? 0}:${onDivider ? archiveSig(archive) : ""}`;
+			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? sig : ""}:${judge?.flags?.length ?? 0}`;
 			const cached = this.runEls.get(g.firstId);
 			if (cached && cached.sig === gsig) {
 				t.appendChild(cached.el);
 				continue;
 			}
-			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig, judge, archiveEntry: onDivider && !(archive && archive.entries.length) });
+			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig, judge });
 			this.runEls.set(g.firstId, { sig: gsig, el });
 			t.appendChild(el);
 		}
@@ -867,12 +897,7 @@ class PiView extends PiViewBase {
 		const el = document.createElement("div");
 		if (g.type === "epoch") {
 			el.className = "pdh-epoch";
-			el.createSpan({ text: `— 上下文已${g.entry.kind === "pi.reset" ? "重置" : "压缩"} —` });
-			if (ctx.archiveEntry) {
-				// 最新一道分隔线承载「查看此前的对话」（pi-durable 1.5 起完整历史仍在库里；只读回看，不在模型上下文里）
-				if (p0(this).archive?.loading) el.createSpan({ cls: "pdh-note", text: " 加载中…" });
-				else el.createEl("button", { cls: "pdh-btn pdh-older", text: "查看此前的对话", title: "加载这道分隔线之前的对话（只读回看，不在模型上下文里）" }).onclick = () => void p0(this).loadOlder();
-			}
+			el.textContent = `— 上下文已${g.entry.kind === "pi.reset" ? "重置" : "压缩"} —`;
 			return el;
 		}
 		el.className = "pdh-run" + (g.steer ? " steer" : "");
@@ -1489,6 +1514,16 @@ class PiDurableHostPlugin extends PiPluginBase {
 		}
 		return this.insertAtCursor(text);
 	}
+	/** 打开保管库内链接（issue #200）：目标可含 #子路径；newLeaf = 新标签页打开（Cmd/Ctrl+点击）。返回是否成功。 */
+	openLink(target, { newLeaf = false } = {}) {
+		try {
+			this.app.workspace.openLinkText(String(target ?? ""), "", newLeaf);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	/** 插到当前笔记的光标处（issue #179）。 */
 	insertAtCursor(text) {
 		const editor = this.app.workspace.activeEditor?.editor;
@@ -1639,8 +1674,8 @@ module.exports.__internals = {
 	ApiError,
 	archiveBoundary,
 	archiveNextBefore,
-	archiveSig,
 	archiveValid,
+	classifyLink,
 	currentModelOption,
 	modelCatalogFrom,
 	modelOptions,

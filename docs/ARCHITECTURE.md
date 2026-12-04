@@ -117,8 +117,10 @@ daemon 里「对一个会话的观察」抽象成**流**：watch + transcript �
   待批不显示、不计入状态栏；「批准并继续」= `POST /api/approve`（唤醒挂起的调用，`woke: delivered`），「拒绝」= `/api/approvals/dismiss`
 - **上下文传路径不传全文**：「就当前笔记提问」只发相对路径 + 问题（agent 自己 `read`），「处理选区」才发选区文本
 - **归档回看**（issue #199）：边界 = 视图里最新一道分隔线的 `head`（与 `lib/format.js` 的 activeEntries 同源；分隔线条目本身
-  可能在视图中部），入口按钮挂在分隔线上，归档区置顶；`/api/entries?before=` 按会话分页，会话 / 边界变了归档作废（`archiveValid`）；
+  可能在视图中部、落在尾部窗口之外，所以入口固定置顶一行），归档区置顶；`/api/entries?before=` 按会话分页，会话 / 边界变了归档作废（`archiveValid`）；
   清空前记录滚动位置与高度，补内容后把阅读位置顶回去
+- **回答里的链接**（issue #200）：对话区上委托点击；`classifyLink` 识别 Obsidian 渲染出的 `a.internal-link`（data-href，可含 #子路径）/
+  `a.external-link` / 裸 http(s)；内链走 `workspace.openLinkText`（Cmd/Ctrl+点击新标签页），外链走系统浏览器
 - **模型 / 思考档位在设置里切换**（issue #196）：目录 `GET /api/models`（providers[].models，每项带 thinkingLevels），当前值取会话视图的
   `pi.agent`；`POST /api/config { session, model, thinkingLevel }` 一次请求、服务端按新模型校验档位；换模型时档位不被支持就切到最高档
   （`thinkingAfterModelChange`，纯函数）
