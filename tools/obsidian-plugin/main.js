@@ -292,6 +292,7 @@ function toolCardModel(call, resultEntry, liveTool, ctx) {
 		output: output.length > 2000 ? "…\n" + output.slice(-2000) : output,
 		started: Boolean(live),
 		diagnostics: resultEntry?.data?.diagnostics ?? live?.diagnostics ?? [],
+		...(call?.name === "edit" || call?.name === "write" ? editTarget(call, resultEntry) : {}), // path / beforeTs / diff / diffRows（可回滚目标）
 	};
 }
 /** 工具卡片 HTML（所有动态文本都转义）。运行中的卡片带 tc-elapsed（走秒只改写这个 span）。 */
@@ -306,8 +307,10 @@ function toolCardHtml(m) {
 		body += `<details${m.status === "running" ? " open" : ""}><summary>参数</summary><pre class="code">${esc(args.length > 800 ? args.slice(0, 800) + "…" : args)}</pre></details>`;
 	}
 	if (m.path) body += `<div class="muted">📄 ${esc(m.path)}</div>`;
+	if (m.diffRows?.length) body += diffHtml(m.diffRows); // edit：结果自带的 unified diff
 	if (m.output) body += `<pre class="code tc-out">${esc(m.output)}</pre>`;
 	else if (m.started) body += `<div class="muted">⏳ 已启动，尚无输出…</div>`; // 空体卡片看起来像坏了
+	if (m.path && m.beforeTs !== undefined && m.status === "ok") body += `<div class="pdh-actions"><button class="pdh-btn" data-rollback="${esc(m.path)}" data-before="${m.beforeTs ?? ""}" title="用「文件恢复」里编辑前最近的一份快照覆盖回去">回滚到编辑前</button></div>`;
 	for (const d of m.diagnostics ?? []) if (d?.message) body += `<div class="muted">⚠ ${esc(d.message)}</div>`;
 	return `<div class="tool-card ${esc(m.status)}" data-call="${callId}"><details open><summary class="tc-head">${head}</summary><div class="tc-body">${body}</div></details></div>`;
 }
@@ -340,6 +343,54 @@ function keyDecision({ key, shiftKey, metaOrCtrl }) {
 function askBody({ content, decision, busy, session }) {
 	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
 }
+// ---------------------------------------------------------------------------
+// 编辑笔记的 diff 视图与回滚（issue #203）：pi 的 edit 工具结果自带 details.diff（带上下文的 unified diff），直接渲染；
+// 回滚 = 用 Obsidian「文件恢复」核心插件的快照（IndexedDB <appId>-backup / backups / { path, ts, data }，只读访问）
+// 里「编辑前最近的一份」覆盖回去（vault.modify，覆盖本身也进文件恢复，可再回退）。快照库 schema 无公开文档：运行时探测，对不上就降级
+// ---------------------------------------------------------------------------
+
+/** unified diff → 行（add / del / ctx / meta）；空行跳过。 */
+function diffRows(text) {
+	const out = [];
+	for (const raw of String(text ?? "").replace(/\r\n/g, "\n").split("\n")) {
+		if (!raw.trim()) continue;
+		if (/^(\+\+\+ |--- |@@ )/.test(raw)) out.push({ kind: "meta", text: raw });
+		else if (raw.startsWith("+")) out.push({ kind: "add", text: raw.slice(1) });
+		else if (raw.startsWith("-")) out.push({ kind: "del", text: raw.slice(1) });
+		else out.push({ kind: "ctx", text: raw.replace(/^[ \t]/, "") });
+	}
+	return out;
+}
+/** diff 行 → HTML（全转义；+ 绿 - 红，hunk / 文件头淡色）；最多渲染 400 行，超出截断提示。 */
+function diffHtml(rows, max = 400) {
+	const list = (rows ?? []).slice(0, max);
+	const body = list.map((r) => `<div class="dl ${esc(r.kind)}">${esc(r.kind === "meta" ? r.text : (r.kind === "add" ? "+ " : r.kind === "del" ? "- " : "  ") + r.text)}</div>`).join("");
+	const more = (rows ?? []).length > max ? `<div class="dl meta">… 还有 ${(rows.length || 0) - max} 行</div>` : "";
+	return `<div class="tc-diff">${body}${more}</div>`;
+}
+/** write / edit 的结果条目 → 可回滚目标：{ path, beforeTs }；不是这两类、出错、或没有 path → null。beforeTs 取结果条目的时间戳。 */
+function editTarget(call, resultEntry) {
+	if (!call || !resultEntry) return null;
+	const result = resultEntry.model?.[0];
+	if (!result || result.isError) return null;
+	if (call.name !== "write" && call.name !== "edit") return null;
+	const path = typeof call.arguments?.path === "string" && call.arguments.path.trim() ? call.arguments.path : null;
+	if (!path) return null;
+	const ts = Number(result.timestamp ?? resultEntry.model?.[0]?.timestamp);
+	return { path, beforeTs: Number.isFinite(ts) && ts > 0 ? ts : null, diff: typeof result.details?.diff === "string" ? result.details.diff : null, diffRows: typeof result.details?.diff === "string" ? diffRows(result.details.diff) : [] };
+}
+/** 快照里挑「编辑前最近的一份」：限定 path，ts ≤ beforeTs 的最大者；beforeTs 未知时挑最新一份。 */
+function pickSnapshot(records, beforeTs, path = null) {
+	let best = null;
+	for (const r of records ?? []) {
+		if (!r || typeof r.path !== "string" || typeof r.data !== "string" || !Number.isFinite(Number(r.ts))) continue;
+		if (path !== null && r.path !== path) continue;
+		if (beforeTs != null && Number(r.ts) > beforeTs) continue;
+		if (!best || Number(r.ts) > Number(best.ts)) best = r;
+	}
+	return best;
+}
+
 // ---------------------------------------------------------------------------
 // 输入区 / 命令面板（issue #201）：host 命令 + pi prompts（GET /api/commands，同名去重），参数语义与 pi CLI / Web UI 同源
 // （substituteArgs：$1 / $ARGUMENTS / $@ / ${1:-默认} / ${@:起:长}）。host 命令全部按会话参数走，不碰 daemon 的当前会话
@@ -716,6 +767,27 @@ class PromptModal extends (obsidian ? obsidian.Modal : class {}) {
 	}
 }
 
+/** 确认框（issue #203）：一句话说明 + 确认 / 取消；确认走 onSubmit。 */
+class ConfirmModal extends (obsidian ? obsidian.Modal : class {}) {
+	constructor(app, { title, text, submitText = "确定", onSubmit }) {
+		super(app);
+		Object.assign(this, { title, text, submitText, onSubmit });
+	}
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.addClass("pdh-prompt");
+		contentEl.createEl("h4", { text: this.title });
+		contentEl.createDiv({ cls: "pdh-note", text: this.text });
+		const row = contentEl.createDiv({ cls: "pdh-input-row" });
+		row.createEl("button", { cls: "pdh-btn mod-cta", text: this.submitText }).onclick = () => void this.submit();
+		row.createEl("button", { cls: "pdh-btn", text: "取消" }).onclick = () => this.close();
+	}
+	async submit() {
+		this.close();
+		await this.onSubmit();
+	}
+}
+
 /** 复制到剪贴板：优先 Clipboard API，受限时退回 execCommand。 */
 async function copyText(text) {
 	try {
@@ -821,6 +893,11 @@ class PiView extends PiViewBase {
 	}
 	/** 对话区里的链接点击（委托）：保管库内链接 → openLinkText（Cmd/Ctrl+点击新标签页）；外链 → 系统浏览器；其余带 href 的按外链处理。 */
 	onTranscriptClick(ev) {
+		const rollback = ev.target?.closest?.("[data-rollback]");
+		if (rollback) {
+			void this.p.rollbackEdit(rollback.dataset.rollback, rollback.dataset.before ? Number(rollback.dataset.before) : null);
+			return;
+		}
 		const anchor = ev.target?.closest?.("a");
 		const link = classifyLink(anchor);
 		if (!link) return;
@@ -1748,6 +1825,68 @@ class PiDurableHostPlugin extends PiPluginBase {
 		return command.exec(String(args ?? "").trim());
 	}
 
+	/**
+	 * 读「文件恢复」里某个路径的快照（issue #203）。只读访问它的 IndexedDB：库名 <appId>-backup、store backups、记录 { path, ts, data }——
+	 * schema 无公开文档，对不上就返回 null（调用方降级提示），绝不出错。
+	 */
+	async fileRecoverySnapshots(path) {
+		try {
+			const appId = this.app.appId;
+			if (!appId || typeof indexedDB === "undefined") return null;
+			const db = await new Promise((resolve, reject) => {
+				const r = indexedDB.open(`${appId}-backup`);
+				r.onsuccess = () => resolve(r.result);
+				r.onerror = () => reject(r.error);
+			});
+			try {
+				if (!db.objectStoreNames.contains("backups")) return null;
+				const records = await new Promise((resolve, reject) => {
+					const req = db.transaction("backups", "readonly").objectStore("backups").getAll();
+					req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+					req.onerror = () => reject(req.error);
+				});
+				return records.filter((r) => r && r.path === path && typeof r.data === "string");
+			} finally {
+				db.close();
+			}
+		} catch {
+			return null;
+		}
+	}
+	/** 回滚到编辑前（issue #203）：取编辑前最近的一份快照 → 确认 → vault.modify（覆盖本身也进文件恢复）。返回是否完成。 */
+	async rollbackEdit(path, beforeTs) {
+		const records = await this.fileRecoverySnapshots(path);
+		if (!records) {
+			new (obsidian.Notice)(`读不到「文件恢复」的快照库（需要开启核心插件「文件恢复」；若 Obsidian 升级改了存储格式，这里要跟着改）`, 8000);
+			return false;
+		}
+		const snap = pickSnapshot(records, beforeTs ?? null, path);
+		if (!snap) {
+			new (obsidian.Notice)(`「文件恢复」里没有 ${path} 在编辑前的快照`, 6000);
+			return false;
+		}
+		const when = new Date(snap.ts).toLocaleString();
+		return new Promise((resolve) => {
+			new ConfirmModal(this.app, {
+				title: "回滚到编辑前",
+				text: `用「文件恢复」在 ${when} 的快照覆盖 ${path}？当前内容会先进「文件恢复」，还能再回退。`,
+				submitText: "覆盖回去",
+				onSubmit: async () => {
+					try {
+						const file = this.app.vault.getAbstractFileByPath(path);
+						if (file) await this.app.vault.modify(file, snap.data);
+						else await this.app.vault.create(path, snap.data);
+						new (obsidian.Notice)(`已回滚 ${path}（${when} 的快照）`, 4000);
+						resolve(true);
+					} catch (error) {
+						new (obsidian.Notice)(`回滚失败：${error?.message ?? error}`, 6000);
+						resolve(false);
+					}
+				},
+			}).open();
+		});
+	}
+
 	/** 打开保管库内链接（issue #200）：目标可含 #子路径；newLeaf = 新标签页打开（Cmd/Ctrl+点击）。返回是否成功。 */
 	openLink(target, { newLeaf = false } = {}) {
 		try {
@@ -1911,6 +2050,10 @@ module.exports.__internals = {
 	archiveValid,
 	classifyLink,
 	commandCandidates,
+	diffHtml,
+	diffRows,
+	editTarget,
+	pickSnapshot,
 	commandPrefix,
 	currentModelOption,
 	modelCatalogFrom,

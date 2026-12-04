@@ -119,6 +119,9 @@ daemon 里「对一个会话的观察」抽象成**流**：watch + transcript �
 - **归档回看**（issue #199）：边界 = 视图里最新一道分隔线的 `head`（与 `lib/format.js` 的 activeEntries 同源；分隔线条目本身
   可能在视图中部、落在尾部窗口之外，所以入口固定置顶一行），归档区置顶；`/api/entries?before=` 按会话分页，会话 / 边界变了归档作废（`archiveValid`）；
   清空前记录滚动位置与高度，补内容后把阅读位置顶回去
+- **编辑的 diff 与回滚**（issue #203）：pi 的 `edit` 结果自带 `details.diff`，卡片直接渲染（`diffRows` / `diffHtml`）；`editTarget` 给出
+  可回滚目标（path + 结果时间戳）；回滚 = 只读访问「文件恢复」的 IndexedDB（`<appId>-backup` / `backups` / `{ path, ts, data }`，运行时探测），
+  `pickSnapshot` 取编辑前最近的一份，确认后 `vault.modify`。不用 git：git 只能回到上一次提交，不是「编辑前」
 - **`/` 命令面板**（issue #201）：当前行是 `/xxx`（无空格）时弹候选；host 命令（全部按会话参数走）+ `GET /api/commands`（pi prompts，
   同名去重）；发送时 `resolveCommand`：host 命令就地执行、自定义命令按 `substituteArgs`（与 Web UI 逐字相同）展开后发送、未知不发送
 - **回答里的链接**（issue #200）：对话区上委托点击；`classifyLink` 识别 Obsidian 渲染出的 `a.internal-link`（data-href，可含 #子路径）/

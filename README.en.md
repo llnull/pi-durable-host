@@ -125,6 +125,9 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
 - **Archive lookup**: the conversation before a compaction / reset divider loads page by page from a pinned "show earlier
   conversation" row (`/api/entries?before=`), shown as a read-only archive (marked as outside the model context); the reading
   position is kept when content is prepended
+- **Agent edits: visible and reversible**: `edit` tool cards show the +/- diff straight from the tool result; successful write / edit
+  cards carry "roll back to before this edit", which restores the most recent snapshot before the edit from Obsidian's File Recovery
+  core plugin (its snapshot store is read only; the overwrite itself lands in File Recovery and can be undone again)
 - **`/` command palette in the input**: host commands (`/model` `/cwd` `/instructions` `/approve` `/help`, all scoped to this
   vault's session) + pi prompts (`~/.pi/agent/prompts/*.md` and the project's `.pi/prompts`; argument semantics as in the pi CLI:
   `$1` `$ARGUMENTS` `${1:-default}`); ↑↓ to pick, Enter/Tab to insert, Esc to close; unknown commands are not sent
@@ -156,7 +159,8 @@ desktop only.
   `.obsidian/` and intercepts obvious writes / deletes there in bash (`PI_DURABLE_VAULT_GUARD`, on by default)
 - **Recommend `guard.mode = block`** (host.json): dangerous commands suspend until approved in Obsidian, then continue automatically;
   in `flag` mode they are only logged and the plugin's approval UI has nothing to do
-- **Recommend enabling File Recovery** (core plugin): the agent edits notes directly; snapshots make rollback possible
+- **File Recovery must be enabled** (core plugin): "roll back to before this edit" reads its snapshots; without it there is nothing to
+  roll back to (the snapshot store's layout is undocumented — the plugin probes it at runtime and says so clearly if it changes)
 - SSE needs the daemon to allow the `app://obsidian.md` origin (default); if SSE cannot connect the plugin falls back to polling (every 5s) and retries SSE every 60s.
   The daemon must run the current code (per-session endpoints): on an older daemon the cwd set at bind time lands on the *current* session instead.
   Dev loop and the real-Obsidian verification record: `docs/OBSIDIAN-PLUGIN-VERIFY.md`;

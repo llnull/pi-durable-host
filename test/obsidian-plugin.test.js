@@ -435,3 +435,29 @@ test("/ 命令面板（issue #201）：参数拆分与模板展开（与 Web UI 
 	assert.equal(I.resolveCommand("普通 /model 文本", cmds).kind, "plain");
 	assert.equal(I.resolveCommand("  普通提问\n", cmds).content, "  普通提问\n", "原文发送，不改写");
 });
+
+test("编辑笔记的 diff 与回滚（issue #203）：diff 拆行与 HTML（转义 / 截断）、可回滚目标、编辑前快照的挑选", () => {
+	const rows = I.diffRows("--- a/x.md\n+++ b/x.md\n@@ -1,2 +1,2 @@\n line1\n-line2\n+LINE2\n\n line3");
+	assert.deepEqual(rows.map((r) => r.kind + ":" + r.text), ["meta:--- a/x.md", "meta:+++ b/x.md", "meta:@@ -1,2 +1,2 @@", "ctx:line1", "del:line2", "add:LINE2", "ctx:line3"], "空行跳过，+ / - / 上下文 / 头分开");
+	const html = I.diffHtml(rows);
+	assert.ok(html.includes('class="dl add">+ LINE2<') && html.includes('class="dl del">- line2<') && html.includes('class="dl meta">@@ -1,2 +1,2 @@<'));
+	assert.ok(!I.diffHtml(I.diffRows("a\n-b\n+c <x>")).includes("<x>"), "转义");
+	const many = I.diffHtml(Array.from({ length: 450 }, (_, i) => ({ kind: "ctx", text: "l" + i })));
+	assert.ok(many.includes("还有 50 行") && !many.includes("l449"));
+	const result = { id: 9, kind: "pi.tool-result", model: [{ toolCallId: "c", toolName: "edit", isError: false, timestamp: 1796390000000, details: { diff: "-a\n+b" }, content: [] }] };
+	assert.deepEqual(I.editTarget({ name: "edit", arguments: { path: "notes/a.md" } }, result), { path: "notes/a.md", beforeTs: 1796390000000, diff: "-a\n+b", diffRows: [{ kind: "del", text: "a" }, { kind: "add", text: "b" }] });
+	assert.equal(I.editTarget({ name: "write", arguments: { path: "n.md" } }, result).diff, "-a\n+b");
+	assert.equal(I.editTarget({ name: "write", arguments: { path: "n.md" } }, { model: [{ isError: true }] }), null, "出错的结果不可回滚");
+	assert.equal(I.editTarget({ name: "bash", arguments: { path: "n.md" } }, result), null);
+	assert.equal(I.editTarget({ name: "edit", arguments: { path: "" } }, result), null, "没有 path");
+	assert.equal(I.editTarget(null, result), null);
+	const m = I.toolCardModel({ name: "edit", arguments: { path: "notes/a.md" } }, result, null, { clock: { skew: 0, started: {} }, outputSeen: new Map() });
+	assert.ok(m.path === "notes/a.md" && I.toolCardHtml(m).includes('data-rollback="notes/a.md"') && I.toolCardHtml(m).includes("tc-diff"), "卡片带 diff 与回滚按钮");
+	const snaps = [{ path: "n.md", ts: 100, data: "v1" }, { path: "n.md", ts: 300, data: "v3" }, { path: "n.md", ts: 200, data: "v2" }, { path: "other.md", ts: 250, data: "x" }];
+	assert.equal(I.pickSnapshot(snaps, 250, "n.md")?.data, "v2", "编辑前最近的一份（限定 path）");
+	assert.equal(I.pickSnapshot(snaps, 250)?.data, "x", "不限定 path 就是所有记录里最近的");
+	assert.equal(I.pickSnapshot(snaps, 300, "n.md")?.data, "v3");
+	assert.equal(I.pickSnapshot(snaps, 99, "n.md"), null, "编辑前没有快照");
+	assert.equal(I.pickSnapshot(snaps, null, "n.md")?.data, "v3", "时间未知：最新一份");
+	assert.equal(I.pickSnapshot([{ path: "n.md", ts: "x", data: "bad" }], null), null, "坏记录忽略");
+});

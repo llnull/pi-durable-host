@@ -7,8 +7,8 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 67 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
-//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、归档分页回看（脚本在 7698 起 SSE 阻断代理）
+//                                                               在真实 Obsidian 里跑 71 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、agent 改笔记的 diff 与回滚（临时笔记）、归档分页回看（脚本在 7698 起 SSE 阻断代理）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -487,6 +487,43 @@ if (cmd === "install") {
 			fsx.rmSync(promptFile, { force: true });
 			if (!hadDir) fsx.rmSync(promptsDir, { recursive: true, force: true });
 			V = await panel();
+			// diff 与回滚（issue #203）：临时笔记 → 等「文件恢复」拍快照 → agent 用 edit 改它 → 卡片渲染 diff + 「回滚到编辑前」→ 确认 → 内容恢复
+			const staleR = app.vault.getAbstractFileByPath("pdh-rollback-test.md");
+			if (staleR) await app.vault.delete(staleR);
+			const rbNote = await app.vault.create("pdh-rollback-test.md", "# 回滚测试\\n\\n第一行。\\n第二行：原始内容。\\n");
+			let snaps = null;
+			for (let i = 0; i < 60 && !overtime(); i++) {
+				await sleep(500);
+				snaps = await P.fileRecoverySnapshots("pdh-rollback-test.md");
+				if (snaps?.length) break;
+			}
+			check("能读到「文件恢复」的快照（只读它的 IndexedDB）", snaps && snaps.length > 0, JSON.stringify({ n: snaps?.length ?? null }));
+			const beforeText = await app.vault.read(rbNote);
+			await P.ask("用 edit 工具把笔记 pdh-rollback-test.md 里的「第二行：原始内容。」改成「第二行：被 agent 改过。」，只做这一处修改，然后回复 done。");
+			let rbDone = false;
+			for (let i = 0; i < 300 && !overtime(); i++) {
+				await sleep(200);
+				if (!P.view?.docs?.["pi.live"]?.run && /被 agent 改过/.test(await app.vault.read(rbNote))) { rbDone = true; break; }
+			}
+			V = await panel();
+			V.renderTranscript();
+			const rbBtn = [...V.transcript.querySelectorAll("[data-rollback]")].reverse().find((b) => b.dataset.rollback === "pdh-rollback-test.md");
+			const rbCard = rbBtn?.closest(".tool-card");
+			check("agent 用 edit 改了笔记；卡片渲染 diff（+/-）与「回滚到编辑前」", rbDone && Boolean(rbBtn) && /dl add/.test(rbCard?.innerHTML ?? "") && /dl del/.test(rbCard?.innerHTML ?? ""), JSON.stringify({ rbDone, diff: Boolean(rbCard?.querySelector(".tc-diff")) }));
+			rbBtn?.click();
+			await sleep(600);
+			const rbModalText = document.querySelector(".modal-container .pdh-prompt")?.textContent ?? "";
+			const confirmBtn = [...document.querySelectorAll(".modal-container .pdh-prompt button")].find((b) => b.textContent === "覆盖回去");
+			check("回滚前弹确认框（写明快照时间与文件）", Boolean(confirmBtn) && /用「文件恢复」在/.test(rbModalText), rbModalText.slice(0, 90));
+			confirmBtn?.click();
+			for (let i = 0; i < 40; i++) {
+				await sleep(250);
+				if ((await app.vault.read(rbNote)) === beforeText) break;
+			}
+			const afterText = await app.vault.read(rbNote);
+			check("确认后内容恢复为编辑前（快照）", afterText === beforeText, JSON.stringify({ after: afterText.slice(0, 40) }));
+			V = await panel();
+			await app.vault.delete(rbNote);
 			// 归档区（issue #199）：先压缩一次造出分隔线 → 「查看此前的对话」→ 分页加载到最早 → 归档区渲染 → 顶部补内容不跳滚动位置
 			const post2 = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
 			await post2("/api/compact", { session: bound.name, instructions: "二期归档检查：把此前的对话压缩成摘要" });
