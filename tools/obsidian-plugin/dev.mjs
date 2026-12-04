@@ -7,8 +7,8 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 51 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
-//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换（脚本在 7698 起 SSE 阻断代理）
+//                                                               在真实 Obsidian 里跑 55 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、归档分页回看（脚本在 7698 起 SSE 阻断代理）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -388,6 +388,38 @@ if (cmd === "install") {
 			} else check("目录里有可切换的模型", false, JSON.stringify(opts.map((o) => o.value)));
 			V = await panel();
 			check("面板头部显示当前模型与档位", V.sub.textContent.includes(I.agentModelLabel(await agentOf())), V.sub.textContent);
+			// 归档区（issue #199）：先压缩一次造出分隔线 → 「查看此前的对话」→ 分页加载到最早 → 归档区渲染 → 顶部补内容不跳滚动位置
+			const post2 = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
+			await post2("/api/compact", { session: bound.name, instructions: "二期归档检查：把此前的对话压缩成摘要" });
+			let boundary = null;
+			for (let i = 0; i < 300; i++) {
+				await sleep(500);
+				await P.refreshStatus();
+				boundary = I.archiveBoundary(P.view); // 分隔线落账才算压缩完成（compactions 先空后有不靠谱）
+				if (boundary !== null && !P.view?.docs?.["pi.live"]?.run) break;
+			}
+			V = await panel();
+			V.renderTranscript();
+			check("压缩后视图首条是分隔线 → 出现「查看此前的对话」", boundary !== null && /查看此前的对话/.test(V.transcript.textContent), JSON.stringify({ boundary, first: P.view?.entries?.[0]?.kind }));
+			let pages = 0;
+			while (P.archive?.hasMore !== false && pages < 10) {
+				await P.loadOlder();
+				pages++;
+			}
+			const arch = P.archive;
+			check("归档分页加载到最早：条目 id 全部小于边界", arch && arch.hasMore === false && arch.entries.length > 0 && arch.entries.every((e) => e.id < boundary), JSON.stringify({ pages, count: arch?.entries?.length, hasMore: arch?.hasMore }));
+			V.renderTranscript();
+			const archBox = V.transcript.querySelector(".pdh-archive");
+			check("面板归档区：头部标明只读、条目已渲染、脚注「已是最早」", archBox && /此前的对话 · 已加载/.test(archBox.querySelector(".pdh-archive-head")?.textContent ?? "") && archBox.querySelectorAll(".pdh-archive-list > *").length === arch.entries.length && /已是最早/.test(archBox.querySelector(".pdh-archive-foot")?.textContent ?? ""), archBox?.textContent.slice(0, 80));
+			P.archive = null;
+			V.renderTranscript();
+			V.transcript.scrollTop = Math.max(0, Math.round((V.transcript.scrollHeight - V.transcript.clientHeight) / 2));
+			const top0 = V.transcript.scrollTop;
+			const sh0 = V.transcript.scrollHeight;
+			await P.loadOlder();
+			V.renderTranscript();
+			const grew = V.transcript.scrollHeight - sh0;
+			check("顶部补归档内容时保持阅读位置（用户不在底部）", grew > 0 && Math.abs(V.transcript.scrollTop - top0 - grew) <= 2, JSON.stringify({ top0, top1: V.transcript.scrollTop, grew }));
 			P.settings.baseUrl = originalBase; P.reconfigure();
 		}
 		return checks;

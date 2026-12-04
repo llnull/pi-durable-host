@@ -77,3 +77,10 @@
 .pdh-prompt h4 { margin: 0 0 6px; }
 .pdh-notice-text { display: inline-block; margin-right: 8px; }
 .pdh-notice-btn { margin-left: 6px; cursor: pointer; }
+
+/* 归档区（issue #199）：压缩 / 重置之前的对话，只读回看 */
+.pdh-archive { border: 1px dashed var(--background-modifier-border); border-radius: var(--radius-m); padding: 6px 10px 8px; margin: 4px 0 8px; background: var(--background-secondary-alt); display: flex; flex-direction: column; gap: 6px; }
+.pdh-archive-head { color: var(--text-faint); font-size: var(--font-ui-smaller); }
+.pdh-archive-list { display: flex; flex-direction: column; gap: 6px; }
+.pdh-archive-foot { text-align: center; color: var(--text-faint); font-size: var(--font-ui-smaller); }
+.pdh-older-note { text-align: center; }
