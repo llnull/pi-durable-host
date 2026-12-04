@@ -82,6 +82,7 @@ Example custom relay (`~/.pi/agent/models.json`):
 | `PI_DURABLE_JUDGE_ROUTING` | set to `auto` to enable busy-time judge routing (classify steer/queue when whenBusy is not explicit) |
 | `PI_DURABLE_IMAGES` | `read` image support (default on); `0` disables Photon preprocessing — images still pass through as-is within model limits |
 | `PI_DURABLE_CODEMODE` | codemode tool (default: follows pi's `defaultTools`); `0` / `1` overrides (also via `features.codemode` in `data/host.json`) |
+| `PI_DURABLE_CORS_ORIGINS` | extra origins allowed cross-origin (comma-separated). Default allows only Obsidian's desktop renderer origin `app://obsidian.md` (its SSE / fetch need it); listed origins are echoed back, never `*` |
 | `PI_DURABLE_APPROVAL_TIMEOUT` | seconds a dangerous command waits for a decision (default `86400`; also `guard.approvalTimeoutSec` in `data/host.json`). On timeout the call is blocked and the model is told to re-propose |
 
 Requires Node >= 22.19 (the `node:sqlite` ExperimentalWarning can be ignored).
@@ -214,6 +215,12 @@ To verify the chain itself, start the daemon with the drill switch: `PI_DURABLE_
 - pi-durable is experimental; its API changes between versions (this repo pins dependency versions)
 - On a Windows drive mounted into WSL (drvfs), SQLite WAL is slower than ext4; for heavy loads point `PI_DURABLE_DATA_DIR` at ext4
 - The single-writer lock means two daemons cannot share one data directory (use different `PI_DURABLE_DATA_DIR` per instance)
+
+## Development & verification (without touching the live daemon)
+
+`scripts/dev-daemon.mjs` runs the working tree on its own data directory and port (7699 by default): `node scripts/dev-daemon.mjs start --fresh`
+snapshots the live daemon via its online backup (without `host.json`: guard=block, no judge — handy for paths that need clean defaults such as the approval gate);
+`stop / restart / status / log` as expected. `node scripts/ui-smoke.mjs --url http://127.0.0.1:7699/` smoke-tests the UI in a real headless chromium.
 
 ## Deploy rhythm (after code changes)
 
