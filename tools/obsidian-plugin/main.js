@@ -341,6 +341,59 @@ function askBody({ content, decision, busy, session }) {
 	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
 }
 // ---------------------------------------------------------------------------
+// 模型与思考档位的纯逻辑（issue #196）：目录来自 daemon 的 GET /api/models（复用本机 pi 配置），按 provider 分组；
+// 每个模型自带 thinkingLevels（由 thinkingLevelMap 决定）。只改本保管库会话：POST /api/config { session, model, thinkingLevel }
+// ---------------------------------------------------------------------------
+
+/** /api/models 的响应 → 目录（只留用得到的字段；providers[].models 每项含 id / name / contextWindow / reasoning / thinkingLevels）。 */
+function modelCatalogFrom(payload) {
+	const providers = (payload?.providers ?? [])
+		.filter((p) => p && Array.isArray(p.models))
+		.map((p) => ({ id: String(p.id), name: String(p.name ?? p.id), models: p.models.filter((m) => m && m.id) }));
+	return providers.length ? { providers, default: payload.default ?? null, source: payload.source ?? "" } : null;
+}
+/** 目录 → 扁平选项：value = "provider/modelId"。 */
+function modelOptions(catalog) {
+	const out = [];
+	for (const p of catalog?.providers ?? []) {
+		for (const m of p.models ?? []) {
+			out.push({
+				provider: p.id,
+				modelId: String(m.id),
+				value: `${p.id}/${m.id}`,
+				label: `${p.name} / ${m.name ?? m.id}`,
+				thinkingLevels: Array.isArray(m.thinkingLevels) ? m.thinkingLevels.filter((x) => typeof x === "string") : [],
+				reasoning: Boolean(m.reasoning),
+				contextWindow: m.contextWindow ?? null,
+			});
+		}
+	}
+	return out;
+}
+/** 会话当前模型对应的选项；目录里没有（被删 / 换了来源）返回 null。 */
+function currentModelOption(catalog, agent) {
+	const value = `${agent?.model?.provider}/${agent?.model?.modelId}`;
+	return modelOptions(catalog).find((o) => o.value === value) ?? null;
+}
+/** 思考档位的可选项：模型的 thinkingLevels；当前档位不在列表里（旧配置 / 目录变了）也列出来，至少能显示和切走。没有则空数组。 */
+function thinkingOptions(catalog, agent) {
+	const levels = [...(currentModelOption(catalog, agent)?.thinkingLevels ?? [])];
+	if (agent?.thinkingLevel && !levels.includes(agent.thinkingLevel)) levels.unshift(agent.thinkingLevel);
+	return levels;
+}
+/** 换模型时的档位：新模型支持当前档位就保留；否则用新模型的最高档；新模型没有档位概念就清空（null = 模型默认）。 */
+function thinkingAfterModelChange(currentLevel, nextOption) {
+	const levels = nextOption?.thinkingLevels ?? [];
+	if (!levels.length) return null;
+	return levels.includes(currentLevel) ? currentLevel : levels[levels.length - 1];
+}
+/** 「glm-5.4 · high」这样的标签。 */
+function agentModelLabel(agent) {
+	if (!agent?.model?.modelId) return "—";
+	return agent.model.modelId + (agent.thinkingLevel ? ` · ${agent.thinkingLevel}` : "");
+}
+
+// ---------------------------------------------------------------------------
 // 上下文与审批的纯逻辑（issue #179）
 // ---------------------------------------------------------------------------
 
@@ -622,6 +675,8 @@ class PiView extends PiViewBase {
 		this.badge.className = "pdh-badge " + (!conn?.ok || p.handshake || !conn?.exists ? "off" : waiting || busy ? "busy" : "ok");
 		this.sub.empty();
 		this.sub.appendText(`daemon ${p.baseUrl} · 本保管库会话 ${p.sessionName}`);
+		const agent = p.view?.docs?.["pi.agent"];
+		if (agent?.model) this.sub.appendText(` · 模型 ${agentModelLabel(agent)}`);
 		if (conn?.ok && conn.exists && p.streamState !== "open" && p.streamState !== "poll-ok") {
 			this.sub.createEl("br");
 			this.sub.appendText(
@@ -957,6 +1012,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.judges = new Map(); // runFirstId → 体检记录
 		this.approvals = []; // 本会话的待批（sessionApprovals）
 		this.tasks = {}; // 任务图（待批 → 任务 → 会话 的归属用）
+		this.catalog = null; // 模型目录（GET /api/models，refreshStatus 时刷新）
 		this.handshake = null;
 		this.prev = { busy: false, failure: null, waiting: 0 }; // 通知的转移检测基线
 		this.notices = []; // 最近的通知（dev.mjs check 用）
@@ -1059,6 +1115,32 @@ class PiDurableHostPlugin extends PiPluginBase {
 		return sel.trim() ? sel : null;
 	}
 
+	/** 本保管库会话的 agent 配置（模型 / 思考档位 / cwd…）：流在就有最新的；没在按会话读一次。 */
+	async agent() {
+		const fromView = this.view?.docs?.["pi.agent"];
+		if (fromView?.model) return fromView;
+		return (await this.api.get(sessionStateUrl(this.sessionName)).catch(() => null))?.docs?.["pi.agent"] ?? null;
+	}
+	/** 切换本保管库会话的模型（issue #196）：档位按新模型调整（当前档位不支持就切到新模型的最高档）。只改这个会话。 */
+	async applyModel(option, { thinkingLevel } = {}) {
+		if (!option) throw new ApiError("没有可选的模型", 0);
+		const current = await this.agent();
+		const level = thinkingLevel !== undefined ? thinkingLevel : thinkingAfterModelChange(current?.thinkingLevel ?? null, option);
+		const r = await this.api.post("/api/config", {
+			session: this.sessionName,
+			model: { provider: option.provider, modelId: option.modelId },
+			...(level ? { thinkingLevel: level } : {}),
+		});
+		await this.refreshStatus();
+		return { agent: r?.agent ?? null, thinkingLevel: level };
+	}
+	/** 切换本保管库会话的思考档位（null = 模型默认）。 */
+	async applyThinking(level) {
+		const r = await this.api.post("/api/config", { session: this.sessionName, ...(level ? { thinkingLevel: level } : { thinkingLevel: null }) });
+		await this.refreshStatus();
+		return r?.agent ?? null;
+	}
+
 	/** 发送前保存当前文件（issue #178：agent 读的是磁盘上的笔记；Obsidian 平时自动保存，这里补一刀）。 */
 	async saveActiveFile() {
 		const file = this.activeFile();
@@ -1104,11 +1186,14 @@ class PiDurableHostPlugin extends PiPluginBase {
 				const session = info.sessions.find((s) => s.name === name) ?? null;
 				let st = { exists: false, busy: false, waiting: 0 };
 				if (session) {
-					const [approvals, graph, state] = await Promise.all([
+					const [approvals, graph, state, models] = await Promise.all([
 						this.api.get("/api/approvals").catch(() => ({ pending: [] })),
 						this.api.get("/api/tasks").catch(() => ({ graph: { tasks: {} } })),
 						this.view ? Promise.resolve(null) : this.api.get(sessionStateUrl(name, false)).catch(() => null),
+						this.api.get("/api/models").catch(() => null),
 					]);
+					const catalog = modelCatalogFrom(models);
+					if (catalog) this.catalog = catalog; // 拿不到目录时保留上一次的（设置里还能看）
 					if (state?.view && !this.stream) this.view = state.view; // 没有流时用整份视图
 					this.tasks = graph?.graph?.tasks ?? {};
 					const pending = approvals.pending ?? [];
@@ -1359,21 +1444,21 @@ class PiSettingTab extends PiSettingTabBase {
 	display() {
 		const { containerEl } = this;
 		containerEl.empty();
-		new (obsidian.Setting(containerEl)).setName("daemon 地址").setDesc("常驻 daemon（node host.js serve）的地址，默认 http://127.0.0.1:7600").addText((text) =>
+		new (obsidian.Setting)(containerEl).setName("daemon 地址").setDesc("常驻 daemon（node host.js serve）的地址，默认 http://127.0.0.1:7600").addText((text) =>
 			text.setValue(this.plugin.settings.baseUrl).onChange(async (v) => {
 				this.plugin.settings.baseUrl = v;
 				await this.plugin.saveSettings();
 				this.plugin.reconfigure();
 			}),
 		);
-		new (obsidian.Setting(containerEl)).setName("访问令牌").setDesc("daemon 设置了 PI_DURABLE_TOKEN 时填写。存在本机浏览器存储（localStorage），不写进保管库。").addText((text) => {
+		new (obsidian.Setting)(containerEl).setName("访问令牌").setDesc("daemon 设置了 PI_DURABLE_TOKEN 时填写。存在本机浏览器存储（localStorage），不写进保管库。").addText((text) => {
 			text.inputEl.type = "password";
 			text.setValue(this.plugin.getToken()).onChange((v) => {
 				this.plugin.setToken(v.trim());
 				this.plugin.reconfigure();
 			});
 		});
-		new (obsidian.Setting(containerEl)).setName("会话").setDesc("默认每个保管库一个会话（obsidian-<保管库名>，cwd = 保管库路径）；也可指定已有的会话名").addDropdown((drop) =>
+		new (obsidian.Setting)(containerEl).setName("会话").setDesc("默认每个保管库一个会话（obsidian-<保管库名>，cwd = 保管库路径）；也可指定已有的会话名").addDropdown((drop) =>
 			drop.addOption("vault", "按保管库派生").addOption("custom", "自定义").setValue(this.plugin.settings.sessionMode).onChange(async (v) => {
 				this.plugin.settings.sessionMode = v;
 				await this.plugin.saveSettings();
@@ -1381,20 +1466,71 @@ class PiSettingTab extends PiSettingTabBase {
 			}),
 		);
 		if (this.plugin.settings.sessionMode === "custom") {
-			new (obsidian.Setting(containerEl)).setName("会话名").setDesc("字母 / 数字开头，可含 _ . -，最长 64").addText((text) =>
+			new (obsidian.Setting)(containerEl).setName("会话名").setDesc("字母 / 数字开头，可含 _ . -，最长 64").addText((text) =>
 				text.setValue(this.plugin.settings.sessionName).onChange(async (v) => {
 					this.plugin.settings.sessionName = v.trim();
 					await this.plugin.saveSettings();
 				}),
 			);
 		}
-		new (obsidian.Setting(containerEl)).setName("run 结束后通知").setDesc("回答完成、等待审批、异常结束时弹出 Obsidian 通知").addToggle((toggle) =>
+		// 模型（issue #196）：只改本保管库会话；目录来自 daemon（复用本机 pi 配置）
+		containerEl.createEl("h3", { text: "模型（本保管库会话）" });
+		if (!this.plugin.conn?.exists) {
+			containerEl.createDiv({ cls: "pdh-note", text: `尚未绑定本保管库会话 ${this.plugin.sessionName}——绑定后才能配置它的模型。` });
+		} else if (!this.plugin.catalog) {
+			containerEl.createDiv({ cls: "pdh-note", text: "拿不到模型目录（daemon 不可达或协议不匹配）。" });
+			new (obsidian.Setting)(containerEl).setName("模型目录").addButton((button) => button.setButtonText("重新加载").onClick(async () => { await this.plugin.refreshStatus(); this.display(); }));
+		} else {
+			const plugin = this.plugin;
+			const catalog = plugin.catalog;
+			const modelBox = containerEl.createDiv(); // 先占位，agent() 异步回来后再往里填，保持设置项顺序
+			void plugin.agent().then((agent) => {
+				const current = currentModelOption(catalog, agent);
+				const options = modelOptions(catalog);
+				new (obsidian.Setting)(modelBox)
+					.setName("模型")
+					.setDesc(`目录来自 daemon：${catalog.source || "本机 pi 配置"}。当前：${agent?.model?.modelId ?? "—"}${current?.contextWindow ? ` · 上下文 ${Math.round(current.contextWindow / 1000)}k` : ""}${current?.reasoning ? " · 推理" : ""}。只改本保管库会话，不影响 Web UI 和其他会话`)
+					.addDropdown((drop) => {
+						for (const o of options) drop.addOption(o.value, o.label);
+						const value = current?.value ?? (agent?.model ? `${agent.model.provider}/${agent.model.modelId}` : options[0]?.value ?? "");
+						if (!options.some((o) => o.value === value) && value) drop.addOption(value, `${value}（目录里没有）`);
+						drop.setValue(value).onChange(async (v) => {
+							const opt = options.find((o) => o.value === v);
+							try {
+								const r = await plugin.applyModel(opt);
+								new (obsidian.Notice)(`模型 → ${opt?.modelId ?? v}${r.thinkingLevel ? `，思考档位 → ${r.thinkingLevel}` : ""}`, 4000);
+							} catch (error) {
+								new (obsidian.Notice)(`切换模型失败：${error?.message ?? error}`, 6000);
+							}
+							this.display();
+						});
+					});
+				new (obsidian.Setting)(modelBox)
+					.setName("思考档位")
+					.setDesc("推理深度与费用；可选档位由模型的 thinkingLevelMap 决定。「模型默认」= 不显式指定")
+					.addDropdown((drop) => {
+						const levels = thinkingOptions(catalog, agent);
+						drop.addOption("", "模型默认");
+						for (const l of levels) drop.addOption(l, l);
+						drop.setValue(agent?.thinkingLevel ?? "").onChange(async (v) => {
+							try {
+								await plugin.applyThinking(v || null);
+								new (obsidian.Notice)(`思考档位 → ${v || "模型默认"}`, 3000);
+							} catch (error) {
+								new (obsidian.Notice)(`切换档位失败：${error?.message ?? error}`, 6000);
+							}
+							this.display();
+						});
+					});
+			});
+		}
+		new (obsidian.Setting)(containerEl).setName("run 结束后通知").setDesc("回答完成、等待审批、异常结束时弹出 Obsidian 通知").addToggle((toggle) =>
 			toggle.setValue(this.plugin.settings.notify).onChange(async (v) => {
 				this.plugin.settings.notify = v;
 				await this.plugin.saveSettings();
 			}),
 		);
-		new (obsidian.Setting(containerEl)).setName("连接").setDesc("检查 daemon 是否可达、协议是否匹配").addButton((button) =>
+		new (obsidian.Setting)(containerEl).setName("连接").setDesc("检查 daemon 是否可达、协议是否匹配").addButton((button) =>
 			button.setButtonText("检测").onClick(async () => {
 				const c = await this.plugin.refreshStatus();
 				new (obsidian.Notice)(c.ok ? `已连接：本保管库会话 ${c.session}${c.exists ? "" : "（未绑定）"}` : `未连接：${c.detail ?? c.reason}`, 4000);
@@ -1410,7 +1546,11 @@ module.exports.SUPPORTED_PROTO = SUPPORTED_PROTO;
 module.exports.DEFAULT_SETTINGS = DEFAULT_SETTINGS;
 /** 纯逻辑：测试与工具脚本用。 */
 module.exports.__internals = {
+	agentModelLabel,
 	ApiError,
+	currentModelOption,
+	modelCatalogFrom,
+	modelOptions,
 	SESSION_NAME_RE,
 	TAIL_LIMIT,
 	answerPreview,
@@ -1432,6 +1572,8 @@ module.exports.__internals = {
 	keyDecision,
 	lastAnswer,
 	liveSignature,
+	thinkingAfterModelChange,
+	thinkingOptions,
 	makeApi,
 	noticeDecision,
 	transitionNotices,

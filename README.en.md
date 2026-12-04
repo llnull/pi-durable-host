@@ -122,6 +122,9 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
   notice), abnormal end (user-initiated aborts stay silent)
 - **Approvals are per session**: a pending item belongs to the session of the task that produced it; other sessions' (e.g. the
   Web UI's) pending commands never show up here
+- **Switch model / thinking level in settings**: the catalog comes from the daemon (your local pi config, grouped by provider);
+  changes apply to this vault's session only, never to the Web UI or other sessions. If the new model does not support the
+  current thinking level, the highest available level is used. The panel header shows the current model and level
 
 ### Install
 

@@ -116,6 +116,9 @@ daemon 里「对一个会话的观察」抽象成**流**：watch + transcript �
 - **审批按会话归属**：待批条目 `taskId` → 任务图节点 `conversationId` → 会话 `conversationId`（`sessionApprovals`），别的会话的
   待批不显示、不计入状态栏；「批准并继续」= `POST /api/approve`（唤醒挂起的调用，`woke: delivered`），「拒绝」= `/api/approvals/dismiss`
 - **上下文传路径不传全文**：「就当前笔记提问」只发相对路径 + 问题（agent 自己 `read`），「处理选区」才发选区文本
+- **模型 / 思考档位在设置里切换**（issue #196）：目录 `GET /api/models`（providers[].models，每项带 thinkingLevels），当前值取会话视图的
+  `pi.agent`；`POST /api/config { session, model, thinkingLevel }` 一次请求、服务端按新模型校验档位；换模型时档位不被支持就切到最高档
+  （`thinkingAfterModelChange`，纯函数）
 - **零构建、单文件 CommonJS**：纯逻辑经 `__internals` 导出供 `node --test`；`require("obsidian")` 失败时只导出纯逻辑。token 存
   localStorage（`data.json` 在保管库里，可能被同步）
 - **开发回路**：`install.mjs`（不需要 CDP）、`dev.mjs`（经 CDP 热加载 + 在真实 Obsidian 里跑断言：`check` 覆盖加载 / 状态栏 /
