@@ -124,6 +124,9 @@ sidecar 调参（`data/host.json` 的 `judge.sidecar` 段）：`probeTimeoutMs`�
 - **审批只看本会话**：待批条目按所属任务 → 会话归属，别的会话（比如 Web UI 正在用的）的待批不会出现在这里
 - **归档回看**：压缩 / 重置之前的对话，置顶一行「查看此前的对话」分页加载（`/api/entries?before=`），显示为只读归档区（标明不在模型上下文里），
   顶部补内容时保持阅读位置
+- **daemon 未运行时一键启动**：设置里填 daemon 仓库路径（启动命令默认 `node host.js serve`，经登录 shell 执行——所以有你的 PATH，可带环境变量
+  如 `PI_DURABLE_DATA_DIR=…`）；daemon 不可达时面板里出现「启动 daemon」；输出落 `<仓库>/data/plugin-start.log`，进程不随 Obsidian 退出；
+  由 host 托管的进程里拒绝启动（与 CLI 同规则）
 - **agent 改笔记：可见、可回退**：`edit` 的工具卡片直接显示 +/- diff（工具结果自带，不算第二遍）；成功的 write / edit 卡片上有「回滚到编辑前」——
   用 Obsidian「文件恢复」里编辑前最近的一份快照覆盖回去（只读它的快照库；需开启核心插件「文件恢复」；覆盖本身也进文件恢复，可再回退）
 - **输入区 `/` 命令面板**：host 命令（`/model` `/cwd` `/instructions` `/approve` `/help`，全部只作用于本保管库会话）+ pi prompts

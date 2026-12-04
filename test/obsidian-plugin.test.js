@@ -461,3 +461,30 @@ test("编辑笔记的 diff 与回滚（issue #203）：diff 拆行与 HTML（转
 	assert.equal(I.pickSnapshot(snaps, null, "n.md")?.data, "v3", "时间未知：最新一份");
 	assert.equal(I.pickSnapshot([{ path: "n.md", ts: "x", data: "bad" }], null), null, "坏记录忽略");
 });
+
+test("一键启动 daemon（issue #204）：启动计划（托管环境拒绝 / 未填仓库 / 命令为空 / 登录 shell）、输出摘要", () => {
+	assert.deepEqual(I.startPlan({ hostedBy: "123", repoPath: "/r", command: "node host.js serve" }), { ok: false, reason: "hosted", detail: "当前进程由 host daemon 托管（PI_DURABLE_HOSTED_BY=123），不能从托管环境里再起一个 daemon" });
+	assert.equal(I.startPlan({ repoPath: "  ", command: "x" }).reason, "no-repo");
+	assert.equal(I.startPlan({ repoPath: "/r", command: "" }).reason, "no-command");
+	const p = I.startPlan({ repoPath: " /r/ ", command: "PI_DURABLE_DATA_DIR=/tmp/d node host.js serve 7699", shell: "/bin/zsh", platform: "darwin" });
+	assert.equal(p.ok, true);
+	assert.equal(p.file, "/bin/zsh");
+	assert.equal(p.cwd, "/r/");
+	assert.equal(p.logFile, "/r/data/plugin-start.log", "日志落在仓库 data/ 下");
+	assert.deepEqual(p.args, ["-lc", "mkdir -p '/r//data' && (PI_DURABLE_DATA_DIR=/tmp/d node host.js serve 7699) >> '/r/data/plugin-start.log' 2>&1"], "子 shell 里跑（不能用 exec：exec 后不能带环境变量前缀）；输出重定向到文件而不是管道");
+	const w = I.startPlan({ repoPath: "C:/r", command: "node host.js serve", platform: "win32" });
+	assert.ok(w.file === "cmd.exe" && w.args[0] === "/c" && w.args[1].includes('>> "C:/r/data/plugin-start.log" 2>&1') && w.logFile === "C:/r/data/plugin-start.log", JSON.stringify(w.args));
+	assert.equal(I.logTail("a\n" + "x".repeat(500)).length, 401, "日志尾巴截断");
+	assert.equal(I.logTail("\u001b[31mred\u001b[0m\n"), "red", "去颜色、去尾部空白");
+	assert.equal(I.logTail(""), "");
+	assert.equal(I.startPlan({ repoPath: "/r", command: "x", platform: "linux" }).file, "/bin/sh", "没有 SHELL 时用 /bin/sh");
+	const w0 = I.startPlan({ repoPath: "/r", command: "x", platform: "win32" });
+	assert.equal(w0.file, "cmd.exe");
+	assert.equal(w0.args[0], "/c");
+	assert.ok(w0.args[1].includes("(x) >>") && w0.args[1].includes('mkdir "/r\\data"'), w0.args[1]);
+	assert.equal(I.startupErrorSummary("a\n[serve] 已监听\nError: lock held by pid 42\n\n"), "Error: lock held by pid 42");
+	assert.equal(I.startupErrorSummary("\u001b[31mred\u001b[0m line\n").includes("\u001b"), false, "去掉 ANSI 颜色");
+	assert.equal(I.startupErrorSummary("x".repeat(200)).length, 161);
+	assert.equal(I.startupErrorSummary(""), "");
+	assert.equal(I.START_WAIT.maxMs >= 10_000, true);
+});

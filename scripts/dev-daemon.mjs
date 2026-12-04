@@ -53,9 +53,12 @@ async function start() {
 	await stop();
 	mkdirSync(DATA, { recursive: true });
 	const how = await snapshot();
-	for (const name of ["sessions.json", "approvals.json", "approvals-pending.json"]) {
-		const from = path.join(ROOT, "data", name);
-		if (existsSync(from)) copyFileSync(from, path.join(DATA, name));
+	if (how !== "复用已有快照") {
+		// 只在拍新快照时复制映射 / 审批清单：每次 start 都覆盖会把开发期间建的会话映射冲掉（映射回线上的会话）
+		for (const name of ["sessions.json", "approvals.json", "approvals-pending.json"]) {
+			const from = path.join(ROOT, "data", name);
+			if (existsSync(from)) copyFileSync(from, path.join(DATA, name));
+		}
 	}
 	const env = { ...process.env, PI_DURABLE_DATA_DIR: DATA };
 	for (const kv of args.filter((a, i) => args[i - 1] === "--env")) { const i = kv.indexOf("="); env[kv.slice(0, i)] = kv.slice(i + 1); }
