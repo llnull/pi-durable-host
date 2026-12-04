@@ -310,3 +310,51 @@ test("SessionStream：SSE 被拒绝（CLOSED）立即退回轮询；轮询期间
 	stream.stop();
 	assert.equal(created[1].closed, true);
 });
+
+test("模型与思考档位（issue #196）：目录 → 选项、当前模型定位、档位选项、换模型时的档位处理、标签", () => {
+	const payload = {
+		source: "zai via ~/.pi/agent/models.json",
+		default: { provider: "zai", modelId: "glm-5.4" },
+		providers: [
+			{ id: "zai", name: "zai-coding-cn", models: [
+				{ id: "glm-5.4", name: "GLM-5.4", reasoning: true, contextWindow: 1000000, thinkingLevels: ["low", "high", "max"] },
+				{ id: "glm-4.6v", name: "GLM-4.6V", reasoning: true, contextWindow: 128000, thinkingLevels: ["off", "minimal", "low", "medium", "high"] },
+				null,
+			] },
+			{ id: "other", name: "Other", models: [{ id: "plain", name: "Plain", reasoning: false }] },
+		],
+		models: [{ id: "ignored-flat-list" }],
+	};
+	const catalog = I.modelCatalogFrom(payload);
+	assert.equal(catalog.source, "zai via ~/.pi/agent/models.json");
+	assert.equal(I.modelCatalogFrom(null), null);
+	assert.equal(I.modelCatalogFrom({ providers: [] }), null);
+	assert.equal(I.modelCatalogFrom({ providers: [{ id: "x" }] }), null, "providers 没有 models 数组不算目录");
+	const opts = I.modelOptions(catalog);
+	assert.deepEqual(opts.map((o) => o.value), ["zai/glm-5.4", "zai/glm-4.6v", "other/plain"]);
+	assert.equal(opts[0].label, "zai-coding-cn / GLM-5.4");
+	assert.deepEqual(opts[2].thinkingLevels, [], "没有档位概念的模型");
+	const agent = { model: { provider: "zai", modelId: "glm-5.4" }, thinkingLevel: "high" };
+	assert.equal(I.currentModelOption(catalog, agent)?.value, "zai/glm-5.4");
+	assert.equal(I.currentModelOption(catalog, { model: { provider: "gone", modelId: "x" } }), null);
+	assert.deepEqual(I.thinkingOptions(catalog, agent), ["low", "high", "max"]);
+	assert.deepEqual(I.thinkingOptions(catalog, { ...agent, thinkingLevel: "weird" }), ["weird", "low", "high", "max"], "当前档位不在列表里也列出来，能切走");
+	// 换模型：当前档位被支持就保留；否则新模型的最高档；没有档位概念就清空
+	assert.equal(I.thinkingAfterModelChange("high", opts[0]), "high");
+	assert.equal(I.thinkingAfterModelChange("max", opts[1]), "high", "glm-4.6v 没有 max → 最高档 high");
+	assert.equal(I.thinkingAfterModelChange(null, opts[1]), "high");
+	assert.equal(I.thinkingAfterModelChange("high", opts[2]), null);
+	assert.equal(I.thinkingAfterModelChange("high", null), null);
+	assert.equal(I.agentModelLabel(agent), "glm-5.4 · high");
+	assert.equal(I.agentModelLabel({ model: { modelId: "m" } }), "m");
+	assert.equal(I.agentModelLabel(null), "—");
+});
+
+test("静态检查：`new (obsidian.X(args))` 这种写法会先不带 new 调用构造器（设置页一打开就崩，#177 起的 bug），不得出现", () => {
+	const src = readFileSync(new URL("../tools/obsidian-plugin/main.js", import.meta.url), "utf8");
+	const bad = [...src.matchAll(/new \((obsidian\.[A-Za-z]+)\(([^()]*)\)\)/g)].map((m) => m[0]);
+	assert.deepEqual(bad, [], bad.join("\n"));
+	// 正确形式：构造器表达式加括号、参数在外
+	assert.ok(src.includes("new (obsidian.Setting)(containerEl)"));
+	assert.ok(src.includes("new (obsidian.Notice)("));
+});

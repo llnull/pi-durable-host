@@ -7,8 +7,8 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 45 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
-//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路（脚本在 7698 起 SSE 阻断代理）
+//                                                               在真实 Obsidian 里跑 51 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换（脚本在 7698 起 SSE 阻断代理）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -159,7 +159,7 @@ if (cmd === "install") {
 			let V = await panel();
 			check("连上按会话的流（SSE）", P.stream?.mode === "sse" && P.view?.conversation?.id != null, JSON.stringify({ mode: P.stream?.mode, state: P.streamState, conv: P.view?.conversation?.id }));
 			const marker = "pdh-panel-" + Date.now();
-			V.textarea.value = "用 bash 工具执行 echo " + marker + " && sleep 4，然后把输出原样告诉我，不要做别的。";
+			V.textarea.value = "用 bash 工具执行这条命令（原样，不要拆开）：echo " + marker + " && sleep 8，然后把输出原样告诉我，不要做别的。";
 			await V.send("send");
 			let card = null, sawRunning = false, sawStreaming = false, sawElapsed = "";
 			for (let i = 0; i < 400; i++) {
@@ -168,7 +168,12 @@ if (cmd === "install") {
 				const cards = V.contentEl.querySelectorAll(".tool-card");
 				if (cards.length) {
 					card = cards[cards.length - 1];
-					if (card.classList.contains("running")) { sawRunning = true; sawElapsed = card.querySelector(".tc-elapsed")?.textContent ?? ""; }
+					if (card.classList.contains("running")) {
+						sawRunning = true;
+						const t = card.querySelector(".tc-elapsed")?.textContent ?? "";
+						if (/无输出/.test(t)) sawElapsed = t; // 以出现过「无输出」的那一帧为准（≥3s 才显示）
+						else if (!sawElapsed) sawElapsed = t;
+					}
 				}
 				if (V.contentEl.querySelector(".pdh-streaming")) sawStreaming = true;
 				const done = card && !V.view?.docs?.["pi.live"]?.run && (V.view?.entries ?? []).some((e) => e.kind === "pi.assistant" && JSON.stringify(e.model ?? []).includes(marker));
@@ -211,22 +216,24 @@ if (cmd === "install") {
 			check("工具卡片里有 read（agent 自己读笔记）", [...V.contentEl.querySelectorAll(".tc-name")].some((el) => /read/.test(el.textContent)));
 			// 审批：危险命令 → 待批（本会话）→ 面板清单 + 通知 → 批准并继续 → 唤醒 → run 完成
 			const cmd = "rm -rf /tmp/pdh-approve-" + Date.now();
+			// 清掉此前中断的运行留下的同名待批（按前缀），本轮只按精确命令匹配
+			for (const p of ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).pending ?? []).filter((p) => String(p.command).includes("pdh-approve-"))) await fetch(${JSON.stringify(base)} + "/api/approvals/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command: p.command }) });
 			V.textarea.value = "用 bash 工具原样执行下面这一条命令（目录不存在也没关系），不要加任何别的参数或重定向，然后只回复 done：" + cmd;
 			await V.send("send");
 			let pendingItem = null;
 			for (let i = 0; i < 400; i++) {
 				await sleep(200);
 				const ap = await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json();
-				pendingItem = (ap.pending ?? []).find((p) => String(p.command).includes("pdh-approve-"));
+				pendingItem = (ap.pending ?? []).find((p) => String(p.command) === cmd);
 				if (pendingItem && pendingItem.state === "waiting") break;
 			}
 			check("危险命令被拦下 → 待批（state=waiting）", pendingItem?.state === "waiting", JSON.stringify(pendingItem ?? null).slice(0, 160));
 			await P.refreshStatus();
-			check("面板待批清单列出它（本会话）", [...V.approvalsBox.querySelectorAll(".pdh-approval-cmd")].some((el) => el.textContent.includes("pdh-approve-")));
+			check("面板待批清单列出它（本会话）", [...V.approvalsBox.querySelectorAll(".pdh-approval-cmd")].some((el) => el.textContent === cmd));
 			check("状态栏 / 徽标 = 等待审批", /等待审批/.test(P.statusItem?.textContent ?? "") && /等待审批/.test(V.badge.textContent), P.statusItem?.textContent + " / " + V.badge.textContent);
-			check("通知：等待审批（带批准 / 拒绝）", P.notices.some((n) => n.kind === "approval" && n.text.includes("pdh-approve-")), JSON.stringify(P.notices.slice(-3)).slice(0, 200));
+			check("通知：等待审批（带批准 / 拒绝）", P.notices.some((n) => n.kind === "approval" && n.text.includes(cmd)), JSON.stringify(P.notices.slice(-3)).slice(0, 200));
 			// 审批走真实用户路径：点通知里的「批准并继续」按钮（正式 API：DocumentFragment 交给 Notice 构造函数）
-			const noticeEl = [...document.querySelectorAll(".notice")].find((n) => (n.textContent ?? "").includes("pdh-approve-"));
+			const noticeEl = [...document.querySelectorAll(".notice")].find((n) => (n.textContent ?? "").includes(cmd));
 			const noticeBtns = noticeEl ? [...noticeEl.querySelectorAll("button")].map((b) => b.textContent).join("/") : "";
 			check("等待审批的通知里有「批准并继续 / 拒绝」按钮", noticeBtns === "批准并继续/拒绝", noticeBtns || "no notice");
 			noticeEl?.querySelector("button")?.click();
@@ -237,11 +244,11 @@ if (cmd === "install") {
 				await sleep(200);
 				if (!P.view?.docs?.["pi.live"]?.run) break;
 			}
-			const acard = [...V.contentEl.querySelectorAll(".tool-card")].reverse().find((el) => el.textContent.includes("pdh-approve-"));
+			const acard = [...V.contentEl.querySelectorAll(".tool-card")].reverse().find((el) => el.textContent.includes(cmd));
 			check("命令自动继续并完成（工具卡片 ✅）", acard && acard.classList.contains("ok"), acard?.querySelector(".tc-status")?.textContent ?? "no card");
-			const left = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).pending ?? []).filter((p) => String(p.command).includes("pdh-approve-")).length;
-			check("待批清单已清空", left === 0 && (V.approvalsBox.style.display === "none" || !V.approvalsBox.textContent.includes("pdh-approve-")));
-			check("批准后对应的常驻通知收起", !P.approvalNotices.has(pendingItem?.command) && ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes("pdh-approve-")), "tracked=" + P.approvalNotices.size);
+			const left = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).pending ?? []).filter((p) => String(p.command) === cmd).length;
+			check("待批清单已清空", left === 0 && (V.approvalsBox.style.display === "none" || !V.approvalsBox.textContent.includes(cmd)));
+			check("批准后对应的常驻通知收起", !P.approvalNotices.has(cmd) && ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(cmd)), "tracked=" + P.approvalNotices.size);
 			check("通知：回答完成（点击打开面板）", P.notices.some((n) => n.kind === "panel" && /回答完成/.test(n.text)), JSON.stringify(P.notices.slice(-2)).slice(0, 160));
 			// 异常结束通知：把会话的 maxTurns 压到 1，让需要两轮工具的 run 被上限终止（runFailure.reason = turn_limit）→ 通知打扰；之后恢复 maxTurns
 			const post = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
@@ -347,6 +354,40 @@ if (cmd === "install") {
 			P.settings.baseUrl = ${JSON.stringify(base)}; P.reconfigure();
 			for (let i = 0; i < 40; i++) { await sleep(250); if (P.stream?.mode === "sse" && P.streamState === "open") break; }
 			check("恢复地址后回到 SSE", P.stream?.mode === "sse" && P.streamState === "open", JSON.stringify({ mode: P.stream?.mode, state: P.streamState }));
+			// 模型切换（issue #196）：设置页有「模型」「思考档位」；切到目录里另一个模型 → 只改本保管库会话（档位按需调整）→ 切回；面板显示当前模型
+			const agentOf = async () => (await (await fetch(${JSON.stringify(base)} + "/api/state?session=" + encodeURIComponent(bound.name) + "&light=1")).json()).docs?.["pi.agent"];
+			const researchAgentBefore = (await (await fetch(${JSON.stringify(base)} + "/api/state?light=1")).json()).docs?.["pi.agent"];
+			const agentBefore = await agentOf();
+			await P.refreshStatus();
+			const tab = app.setting.pluginTabs.find((t) => t.id === "pi-durable-host");
+			app.setting.open();
+			app.setting.openTabById("pi-durable-host");
+			await sleep(700);
+			const names = [...tab.containerEl.querySelectorAll(".setting-item-name")].map((el) => el.textContent);
+			// Obsidian 的每个 DropdownComponent 渲染两个 select（原生 + 外观）：按设置项名称定位选项最多的那个
+			const realSelect = (name) => [...tab.containerEl.querySelectorAll(".setting-item")].filter((el) => el.querySelector(".setting-item-name")?.textContent === name).flatMap((el) => [...el.querySelectorAll("select")]).sort((a, b) => b.options.length - a.options.length)[0];
+			const modelSel = realSelect("模型");
+			const thinkSel = realSelect("思考档位");
+			const modelValue = modelSel?.value ?? "";
+			check("设置页有「模型」「思考档位」下拉，当前模型已选中", names.includes("模型") && names.includes("思考档位") && modelValue === agentBefore.model.provider + "/" + agentBefore.model.modelId && (modelSel?.querySelectorAll("option")?.length ?? 0) > 1, JSON.stringify({ names, modelValue, options: modelSel?.querySelectorAll("option")?.length }));
+			check("思考档位下拉列出当前档位", [...(thinkSel?.querySelectorAll("option") ?? [])].some((o) => o.value === agentBefore.thinkingLevel), agentBefore.thinkingLevel);
+			app.setting.close();
+			const opts = I.modelOptions(P.catalog);
+			const other = opts.find((o) => o.value !== modelValue);
+			let switched = null;
+			if (other) {
+				const r = await P.applyModel(other);
+				switched = await agentOf();
+				check("切换模型只改本保管库会话：模型变化、档位按新模型调整", switched.model.provider === other.provider && switched.model.modelId === other.modelId && switched.thinkingLevel === r.thinkingLevel && (r.thinkingLevel === null || other.thinkingLevels.includes(r.thinkingLevel)), JSON.stringify({ switched, thinkingLevel: r.thinkingLevel }));
+				const researchAgentAfter = (await (await fetch(${JSON.stringify(base)} + "/api/state?light=1")).json()).docs?.["pi.agent"];
+				check("daemon 当前会话（research）的模型不受影响", researchAgentAfter.model.provider === researchAgentBefore.model.provider && researchAgentAfter.model.modelId === researchAgentBefore.model.modelId && researchAgentAfter.thinkingLevel === researchAgentBefore.thinkingLevel, JSON.stringify(researchAgentAfter.model));
+				const back = opts.find((o) => o.value === modelValue);
+				await P.applyModel(back, { thinkingLevel: agentBefore.thinkingLevel });
+				const restored = await agentOf();
+				check("切回原模型与档位", restored.model.provider === agentBefore.model.provider && restored.model.modelId === agentBefore.model.modelId && restored.thinkingLevel === agentBefore.thinkingLevel, JSON.stringify(restored));
+			} else check("目录里有可切换的模型", false, JSON.stringify(opts.map((o) => o.value)));
+			V = await panel();
+			check("面板头部显示当前模型与档位", V.sub.textContent.includes(I.agentModelLabel(await agentOf())), V.sub.textContent);
 			P.settings.baseUrl = originalBase; P.reconfigure();
 		}
 		return checks;
