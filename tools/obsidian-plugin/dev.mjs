@@ -7,8 +7,8 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 55 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
-//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、归档分页回看（脚本在 7698 起 SSE 阻断代理）
+//                                                               在真实 Obsidian 里跑 59 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、归档分页回看（脚本在 7698 起 SSE 阻断代理）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -123,7 +123,11 @@ if (cmd === "install") {
 	const result = await c.evaluate(`(async () => {
 		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 		const checks = [];
-		const check = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+		const t0 = Date.now();
+		let last = t0;
+		const DEADLINE = t0 + 12 * 60_000; // 整体截止：超了就不再等，把已做的结果交回去（外层超时会丢掉全部输出）
+		const overtime = () => Date.now() > DEADLINE;
+		const check = (name, ok, detail) => { const now = Date.now(); checks.push({ name, ok: Boolean(ok), detail: detail ? String(detail) + " «" + ((now - last) / 1000).toFixed(1) + "s»" : "«" + ((now - last) / 1000).toFixed(1) + "s»", ms: now - last }); last = now; };
 		let info = ${CHECKS};
 		check("插件已加载", info.loaded, info.vault);
 		const P = app.plugins.plugins["pi-durable-host"];
@@ -162,7 +166,7 @@ if (cmd === "install") {
 			V.textarea.value = "用 bash 工具执行这条命令（原样，不要拆开）：echo " + marker + " && sleep 8，然后把输出原样告诉我，不要做别的。";
 			await V.send("send");
 			let card = null, sawRunning = false, sawStreaming = false, sawElapsed = "";
-			for (let i = 0; i < 400; i++) {
+			for (let i = 0; i < 400 && !overtime(); i++) {
 				await sleep(100);
 				V.renderTranscript(); // 同步渲染再观察：窗口被遮挡时 Chromium 会暂停 rAF，不能靠它调度
 				const cards = V.contentEl.querySelectorAll(".tool-card");
@@ -202,7 +206,7 @@ if (cmd === "install") {
 				await nl.openFile(note);
 				await sleep(300);
 				await P.ask(I.askAboutNote({ path: note.path, question: "这篇笔记的一级标题是什么？只回复标题文字，不要加 # 号。" }));
-				for (let i = 0; i < 400; i++) {
+				for (let i = 0; i < 400 && !overtime(); i++) {
 					await sleep(200);
 					if (!P.view?.docs?.["pi.live"]?.run && (P.view?.entries ?? []).some((e) => e.kind === "pi.assistant" && JSON.stringify(e.model ?? []).includes(title.slice(0, 12)))) break;
 				}
@@ -221,7 +225,7 @@ if (cmd === "install") {
 			V.textarea.value = "用 bash 工具原样执行下面这一条命令（目录不存在也没关系），不要加任何别的参数或重定向，然后只回复 done：" + cmd;
 			await V.send("send");
 			let pendingItem = null;
-			for (let i = 0; i < 400; i++) {
+			for (let i = 0; i < 400 && !overtime(); i++) {
 				await sleep(200);
 				const ap = await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json();
 				pendingItem = (ap.pending ?? []).find((p) => String(p.command) === cmd);
@@ -240,7 +244,7 @@ if (cmd === "install") {
 			await sleep(1500);
 			const approvedList = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).approved ?? []).map((a) => a.command);
 			check("批准进入已批准清单", pendingItem ? approvedList.includes(pendingItem.command) : false, JSON.stringify(approvedList.slice(-2)));
-			for (let i = 0; i < 400; i++) {
+			for (let i = 0; i < 400 && !overtime(); i++) {
 				await sleep(200);
 				if (!P.view?.docs?.["pi.live"]?.run) break;
 			}
@@ -255,7 +259,7 @@ if (cmd === "install") {
 			await post("/api/config", { session: bound.name, maxTurns: 1 });
 			await P.ask("先用 bash 执行 echo step-1，看到结果后再用 bash 执行 echo step-2，最后把两步的输出告诉我。");
 			let failReason = null;
-			for (let i = 0; i < 450; i++) {
+			for (let i = 0; i < 450 && !overtime(); i++) {
 				await sleep(200);
 				if (!P.view?.docs?.["pi.live"]?.run) { failReason = P.view?.docs?.["pi.live"]?.runFailure?.reason ?? null; break; }
 			}
@@ -266,7 +270,7 @@ if (cmd === "install") {
 			await sleep(2000);
 			await post("/api/abort", { session: bound.name });
 			let abortReason = null;
-			for (let i = 0; i < 200; i++) {
+			for (let i = 0; i < 200 && !overtime(); i++) {
 				await sleep(200);
 				if (!P.view?.docs?.["pi.live"]?.run) { abortReason = P.view?.docs?.["pi.live"]?.runFailure?.reason ?? null; break; }
 			}
@@ -280,8 +284,10 @@ if (cmd === "install") {
 			const selNote = note ?? app.vault.getMarkdownFiles().find((f) => !f.path.startsWith("."));
 			const sl = app.workspace.getLeaf("tab");
 			await sl.openFile(selNote);
-			await sleep(500);
-			const sed = app.workspace.activeEditor.editor;
+			app.workspace.setActiveLeaf(sl, { focus: true }); // 设置弹窗等操作后活动叶子可能不是它
+			for (let i = 0; i < 40 && app.workspace.activeEditor?.file?.path !== selNote.path; i++) await sleep(100); // 等编辑器就位（上一段可能刚删掉被打开的笔记）
+			const sed = app.workspace.activeEditor?.editor;
+			if (!sed) throw new Error("activeEditor 未就位：" + selNote.path);
 			sed.setSelection({ line: 0, ch: 0 }, { line: 2, ch: 0 });
 			const selText = sed.getSelection().trim();
 			const selCmd = app.commands.commands["pi-durable-host:ask-selection"];
@@ -297,7 +303,7 @@ if (cmd === "install") {
 			if (modal) {
 				modal.querySelector("textarea").value = "这段文字是用什么语言写的？只回复语言名称。";
 				modal.querySelectorAll("button")[0].click(); // 发送
-				for (let i = 0; i < 400; i++) {
+				for (let i = 0; i < 400 && !overtime(); i++) {
 					await sleep(200);
 					if (P.view?.docs?.["pi.live"]?.run) sawRun = true;
 					const lastUser = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").at(-1);
@@ -340,7 +346,7 @@ if (cmd === "install") {
 			for (let attempt = 1; attempt <= 3 && !pollDone; attempt++) {
 				pollMark = "poll-ok-" + attempt + "-" + Date.now();
 				await P.ask("不要调用任何工具，只回复一行：" + pollMark);
-				for (let i = 0; i < 200; i++) {
+				for (let i = 0; i < 200 && !overtime(); i++) {
 					await sleep(500);
 					const failure = P.view?.docs?.["pi.live"]?.runFailure?.reason ?? null;
 					if (!P.view?.docs?.["pi.live"]?.run && failure) { pollTries += attempt + ":" + failure + " "; break; } // 模型侧瞬时错误：重试
@@ -388,11 +394,47 @@ if (cmd === "install") {
 			} else check("目录里有可切换的模型", false, JSON.stringify(opts.map((o) => o.value)));
 			V = await panel();
 			check("面板头部显示当前模型与档位", V.sub.textContent.includes(I.agentModelLabel(await agentOf())), V.sub.textContent);
+			// 回答里的链接（issue #200）：让回答包含 [[pdh-link-test]] 与一个外链 → 点击内部链接打开笔记；Cmd/Ctrl+点击新标签页；外链走 window.open
+			const staleL = app.vault.getAbstractFileByPath("pdh-link-test.md");
+			if (staleL) await app.vault.delete(staleL);
+			const linkNote = await app.vault.create("pdh-link-test.md", "# 标题\\n\\n链接目标笔记\\n");
+			const linkMark = "link-ok-" + Date.now();
+			await P.ask("只回复下面两行，不要加别的：\\n[[pdh-link-test]]\\n[外部](https://example.com/" + linkMark + ")");
+			let sawLink = false;
+			for (let i = 0; i < 300 && !overtime(); i++) {
+				await sleep(200);
+				if (!P.view?.docs?.["pi.live"]?.run && /pdh-link-test/.test((await P.getLastAnswer()) ?? "")) { sawLink = true; break; }
+			}
+			V = await panel();
+			V.renderTranscript();
+			const findInt = () => [...V.transcript.querySelectorAll(".msg.agent .e-body.md a.internal-link")].reverse().find((a) => (a.dataset?.href ?? a.getAttribute("href") ?? "").includes("pdh-link-test"));
+			const findExt = () => [...V.transcript.querySelectorAll(".msg.agent .e-body.md a.external-link")].reverse().find((a) => (a.getAttribute("href") ?? "").includes(linkMark));
+			const intLink = findInt();
+			const extLink = findExt();
+			check("回答里的 [[内部链接]] 与外链按 Obsidian 规则渲染成链接", sawLink && Boolean(intLink) && Boolean(extLink), JSON.stringify({ sawLink, int: intLink?.dataset?.href, ext: extLink?.getAttribute?.("href") }));
+			intLink?.click();
+			await sleep(700);
+			const opened = app.workspace.getActiveFile()?.path;
+			check("点击内部链接打开对应笔记", opened === "pdh-link-test.md", String(opened));
+			V.renderTranscript();
+			findInt()?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }));
+			await sleep(700);
+			const linkLeaves = app.workspace.getLeavesOfType("markdown").filter((l) => l.view?.file?.path === "pdh-link-test.md").length;
+			check("Cmd/Ctrl+点击在新标签页打开", linkLeaves >= 2, "leaves=" + linkLeaves);
+			let openedExt = "";
+			const origOpen = window.open;
+			window.open = (u) => { openedExt = String(u); return null; };
+			findExt()?.click();
+			window.open = origOpen;
+			check("点击外链交给系统浏览器（window.open）", openedExt.includes(linkMark), openedExt);
+			for (const l of app.workspace.getLeavesOfType("markdown")) if (l.view?.file?.path === "pdh-link-test.md") l.detach();
+			await app.vault.delete(linkNote);
+			V = await panel();
 			// 归档区（issue #199）：先压缩一次造出分隔线 → 「查看此前的对话」→ 分页加载到最早 → 归档区渲染 → 顶部补内容不跳滚动位置
 			const post2 = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
 			await post2("/api/compact", { session: bound.name, instructions: "二期归档检查：把此前的对话压缩成摘要" });
 			let boundary = null;
-			for (let i = 0; i < 300; i++) {
+			for (let i = 0; i < 300 && !overtime(); i++) {
 				await sleep(500);
 				await P.refreshStatus();
 				boundary = I.archiveBoundary(P.view); // 分隔线落账才算压缩完成（compactions 先空后有不靠谱）
@@ -402,7 +444,7 @@ if (cmd === "install") {
 			V.renderTranscript();
 			check("压缩后视图首条是分隔线 → 出现「查看此前的对话」", boundary !== null && /查看此前的对话/.test(V.transcript.textContent), JSON.stringify({ boundary, first: P.view?.entries?.[0]?.kind }));
 			let pages = 0;
-			while (P.archive?.hasMore !== false && pages < 10) {
+			while (P.archive?.hasMore !== false && pages < 40 && !overtime()) { // 开发会话的历史会越跑越长
 				await P.loadOlder();
 				pages++;
 			}

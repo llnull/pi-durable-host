@@ -84,3 +84,4 @@
 .pdh-archive-list { display: flex; flex-direction: column; gap: 6px; }
 .pdh-archive-foot { text-align: center; color: var(--text-faint); font-size: var(--font-ui-smaller); }
 .pdh-older-note { text-align: center; }
+.pdh-epoch-top { display: flex; gap: 6px; align-items: center; justify-content: center; flex-wrap: wrap; }

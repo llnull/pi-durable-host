@@ -384,6 +384,17 @@ test("归档区（issue #199）：边界 = 最新分隔线的 head（活跃段�
 	assert.deepEqual(a2.entries.map((e) => e.id), [46, 47, 48, 49], "前插 + 按 id 去重 + 丢坏条目");
 	assert.equal(a2.hasMore, false);
 	assert.deepEqual(I.mergeArchive(a0, { items: [], hasMore: false }).entries, [], "一页都没有：空归档、已是最早");
-	assert.equal(I.archiveSig(null), "none");
-	assert.equal(I.archiveSig(a1), "2:true:false");
+});
+
+test("回答里的链接分类（issue #200）：internal-link 用 data-href（可含 #子路径）；external-link / http(s) 为外链；其余带 href 的为 other；非 <a> 为 null", () => {
+	const a = (attrs) => ({ tagName: "A", className: attrs.class ?? "", dataset: attrs.dataset ?? {}, attributes: attrs.attrs ?? {}, getAttribute(name) { return this.attributes[name] ?? null; } });
+	assert.deepEqual(I.classifyLink(a({ class: "internal-link", dataset: { href: "pdh-link-test#标题" }, attrs: { href: "pdh-link-test#标题" } })), { kind: "internal", target: "pdh-link-test#标题" });
+	assert.deepEqual(I.classifyLink(a({ class: "internal-link", attrs: { href: "note.md" } })), { kind: "internal", target: "note.md" }, "没有 data-href 时退回 href");
+	assert.deepEqual(I.classifyLink(a({ class: "external-link", attrs: { href: "https://example.com/x" } })), { kind: "external", target: "https://example.com/x" });
+	assert.deepEqual(I.classifyLink(a({ attrs: { href: "http://a.b/c" } })), { kind: "external", target: "http://a.b/c" }, "裸 http 链接也按外链");
+	assert.deepEqual(I.classifyLink(a({ attrs: { href: "/abs/path" } })), { kind: "other", target: "/abs/path" });
+	assert.equal(I.classifyLink(a({})), null, "没有 href 不算链接");
+	assert.equal(I.classifyLink({ tagName: "SPAN", className: "internal-link", dataset: { href: "x" } }), null, "只认 <a>");
+	assert.equal(I.classifyLink(null), null);
+	assert.equal(I.classifyLink("a"), null);
 });

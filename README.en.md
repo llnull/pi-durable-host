@@ -122,9 +122,11 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
   notice), abnormal end (user-initiated aborts stay silent)
 - **Approvals are per session**: a pending item belongs to the session of the task that produced it; other sessions' (e.g. the
   Web UI's) pending commands never show up here
-- **Archive lookup**: the conversation before a compaction / reset divider loads page by page via "show earlier conversation"
-  (`/api/entries?before=`), pinned at the top as a read-only archive (marked as outside the model context); the reading position
-  is kept when content is prepended
+- **Archive lookup**: the conversation before a compaction / reset divider loads page by page from a pinned "show earlier
+  conversation" row (`/api/entries?before=`), shown as a read-only archive (marked as outside the model context); the reading
+  position is kept when content is prepended
+- **Links in answers**: `[[wikilinks]]` / note links open on click (Cmd/Ctrl+click in a new tab, `#subpath` works), external links
+  go to the system browser; the agent's output is never rewritten
 - **Switch model / thinking level in settings**: the catalog comes from the daemon (your local pi config, grouped by provider);
   changes apply to this vault's session only, never to the Web UI or other sessions. If the new model does not support the
   current thinking level, the highest available level is used. The panel header shows the current model and level
