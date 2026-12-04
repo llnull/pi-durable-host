@@ -1,52 +1,29 @@
 #!/usr/bin/env node
 // Obsidian 插件的开发回路：不重启 Obsidian 就能装载新代码、在真实 Obsidian 里执行断言。
 //
-//   node tools/obsidian-plugin/dev.mjs install <保管库路径>     复制插件文件并启用（需 Obsidian 以调试端口运行，见下）
+//   node tools/obsidian-plugin/dev.mjs install <保管库路径>     复制插件文件并启用（同 install.mjs；不需要调试端口）
 //   node tools/obsidian-plugin/dev.mjs reload [--vault <保管库路径>] [--cdp 9229]
 //                                                               把仓库里的插件文件同步到保管库并热加载（disablePlugin + enablePlugin），立即用上新 main.js
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑断言（插件已加载、状态栏、命令、面板、连接、绑定）
+//                                                               在真实 Obsidian 里跑断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批、上下文命令
+//                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
 //   open -a Obsidian --args --remote-debugging-port=9229
 // 调试端口只在本机回环可达；调试完正常重启 Obsidian 即关闭。
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { installInto } from "./install.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ID = "pi-durable-host";
-const FILES = ["main.js", "manifest.json", "styles.css"];
+const ID = "pi-durable-host"; // 与 install.mjs 的 PLUGIN_ID 一致
 const args = process.argv.slice(2);
 const cmd = args[0];
 const opt = (name, def) => { const i = args.indexOf(name); return i === -1 ? def : args[i + 1]; };
 const CDP = Number(opt("--cdp", "9229"));
 
-/** 把插件文件装进保管库并加入已启用列表。返回 { dir, enabledNow }。不负责让 Obsidian 重新加载。 */
-export function installInto(vaultPath) {
-	const dir = path.join(vaultPath, ".obsidian", "plugins", ID);
-	mkdirSync(dir, { recursive: true });
-	for (const name of FILES) copyFileSync(path.join(HERE, name), path.join(dir, name));
-	const listFile = path.join(vaultPath, ".obsidian", "community-plugins.json");
-	let list = [];
-	if (existsSync(listFile)) {
-		try {
-			const parsed = JSON.parse(readFileSync(listFile, "utf8"));
-			if (Array.isArray(parsed)) list = parsed;
-		} catch {
-			list = [];
-		}
-	}
-	let enabledNow = false;
-	if (!list.includes(ID)) {
-		list.push(ID);
-		enabledNow = true;
-	}
-	writeFileSync(listFile, JSON.stringify(list) + "\n");
-	return { dir, enabledNow, restrictedModePossible: !existsSync(listFile) };
-}
+// 安装逻辑在 install.mjs（installInto）：这里复用，不重复实现
 
 async function connect() {
 	const list = await (await fetch(`http://127.0.0.1:${CDP}/json/list`)).json();

@@ -102,6 +102,54 @@ Requires Node >= 22.19 (the `node:sqlite` ExperimentalWarning can be ignored).
 - **Focus mode**: hide sidebar, narrow reading column
 - SSE auto-reconnect (view recovers seamlessly after daemon hot restart)
 
+## Obsidian plugin (desktop, thin client)
+
+Connects a vault to the local host daemon: ask from inside Obsidian, watch the agent work (tool cards / elapsed timers / streaming),
+approve dangerous commands, insert answers back into notes. The plugin has **no agent logic, touches no database, copies no model
+config** — durable sessions, tools, the approval gate, checkups and observability all come from the host.
+
+- **Parallel to, and isolated from, the Web UI**: one vault ↔ one host session (default `obsidian-<vault>`, `cwd` = vault path).
+  The plugin only ever uses that session and **never reads or changes the daemon's "current session"**: switching sessions in the
+  Web UI does not affect the plugin, and asking / binding in the plugin does not move the Web UI. Neither side links to the other;
+  they share only the daemon itself (storage, model config, approval gate). Run state and checkups belong to each session
+- **Panel**: transcript tail (60 entries by default, "show earlier"), markdown rendering, tool cards (command / path / status /
+  elapsed / time since last output / output tail), streaming answers, pending-approval list (approve & continue / reject).
+  Input: Enter sends (queued while busy), Shift+Enter newline, Cmd/Ctrl+Enter steer, "Abort"
+- **Context commands**: "Pi: ask about current note…" (sends only the relative path + question; the agent reads it itself),
+  "Pi: process selection…", "Pi: insert last answer into current note"; "Copy / insert into current note" on answer bubbles;
+  "📎 insert current note path" in the input area
+- **Notifications**: run finished (answer preview, click opens the panel), waiting for approval (approve / reject right in the
+  notice), abnormal end (user-initiated aborts stay silent)
+- **Approvals are per session**: a pending item belongs to the session of the task that produced it; other sessions' (e.g. the
+  Web UI's) pending commands never show up here
+
+### Install
+
+```bash
+node tools/obsidian-plugin/install.mjs <vault path>                 # copy plugin files + add to enabled list
+node tools/obsidian-plugin/install.mjs <vault path> --port 7699    # daemon not on 7600: also write the daemon URL
+```
+
+Then reload Obsidian (Cmd/Ctrl+R). A "Pi: …" item appears in the status bar; search "Pi" in the command palette. If the daemon uses
+`PI_DURABLE_TOKEN`, enter the token in the plugin settings (kept in localStorage, never written into the vault — `data.json` may be
+synced). Restricted mode (Settings → Community plugins) must be off; the installer warns when the vault had no
+`community-plugins.json` before. On first use the plugin creates the vault's session (without changing the daemon's current
+session); the command "Pi: bind this vault's session" does the same explicitly. Zero build, single CommonJS file (`main.js`),
+desktop only.
+
+### Design decisions & limits
+
+- **Paths, not full text**: "ask about current note" sends the relative path + question and lets the agent `read`; only "process
+  selection" sends the selected text
+- **`.obsidian/` protection**: when the session cwd is a vault, the host's `host-vault-guard` forbids `write` / `edit` under
+  `.obsidian/` and intercepts obvious writes / deletes there in bash (`PI_DURABLE_VAULT_GUARD`, on by default)
+- **Recommend `guard.mode = block`** (host.json): dangerous commands suspend until approved in Obsidian, then continue automatically;
+  in `flag` mode they are only logged and the plugin's approval UI has nothing to do
+- **Recommend enabling File Recovery** (core plugin): the agent edits notes directly; snapshots make rollback possible
+- SSE needs the daemon to allow the `app://obsidian.md` origin (default); if SSE cannot connect the plugin falls back to polling.
+  Dev loop and the real-Obsidian verification record: `docs/OBSIDIAN-PLUGIN-VERIFY.md`;
+  `node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699` runs the full assertion suite inside real Obsidian
+
 ## CLI
 
 When the daemon is running, CLI commands forward to it automatically (single-writer lock is never contended); otherwise they open storage locally:

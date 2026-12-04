@@ -18,6 +18,7 @@
 | `host.js` | CLI 入口（ask/history/context/wait/status/tasks/sessions/approve/backup/timing/restart/serve/config） |
 | `lib/server.js` | 常驻 daemon：HTTP + SSE 增量推送 + REST API |
 | `lib/ui.html` | Web UI（单文件，无构建步骤；单 script 块） |
+| `tools/obsidian-plugin/` | Obsidian 插件（薄客户端，零构建单文件 CommonJS）+ 安装 / 开发回路脚本（`install.mjs` / `dev.mjs`） |
 | `lib/models.js` | 模型层（复用 `~/.pi/agent` 配置；PI_DURABLE_PROVIDER → settings → models.json → auth.json 选型） |
 | `lib/extensions.js` | 自建扩展：host-project-context（AGENTS.md 注入）/ host-guard（审批闸门 + 计时 wrap）/ host-vault-guard（Obsidian 保管库的 `.obsidian/` 保护）/ host-screen（工具结果护栏）/ host-team（subagent 工具） |
 | `lib/sessions.js` | 命名会话 ↔ conversation 映射 |
@@ -97,6 +98,25 @@ daemon 里「对一个会话的观察」抽象成**流**：watch + transcript �
   `/api/abort` / `/api/compact` / `/api/reset { session }`、`GET /api/judge/checkups?session=`；体检记录按会话归属，
   `judge` 帧只发给该会话的流。Web UI 的体检面板只装当前会话的记录、切会话时整份重装——插件的会话产生的体检不会混进
   Web UI 的健康统计。
+
+### Obsidian 插件（tools/obsidian-plugin，issue #174–#180）
+
+薄客户端：不含 agent 逻辑、不碰数据库、不复制模型配置，只负责提问、看过程、审批。与 Web UI **并行隔离**——固定使用本保管库
+的会话，不读也不改 daemon 的「当前会话」，两边不互设跳转入口（见上文「会话视图流」）。
+
+- **状态归插件、视图只负责画**（`PiDurableHostPlugin` 持有 `view` / `clock` / `outputSeen` / `judges` / `approvals` / `stream`，
+  `PiView` 只渲染）：通知要在面板没开时也能触发。流按会话订阅（`GET /api/events?session=X`），一次都没握手成功就退回
+  每 5s 轮询 `/api/state?session=`；待批清单没有帧，按 5s（忙 / 有待批）/ 15s（空闲）轮询
+- **帧协议与 Web UI 同源**：`applyFrame` / `groupRuns` / `toolCardModel` / `toolCardHtml` / `elapsedParts` 与 `lib/ui.html` 的
+  `applyEvent` / `groupRuns` / `toolCardHtml` / `elapsedParts` 逐条对应，不另造协议；工具走秒的起点来自帧里的 `toolStarted`
+  （skew + slots），走秒在本地。已完成轮次按签名复用 DOM，流式期间只重绘末轮
+- **审批按会话归属**：待批条目 `taskId` → 任务图节点 `conversationId` → 会话 `conversationId`（`sessionApprovals`），别的会话的
+  待批不显示、不计入状态栏；「批准并继续」= `POST /api/approve`（唤醒挂起的调用，`woke: delivered`），「拒绝」= `/api/approvals/dismiss`
+- **上下文传路径不传全文**：「就当前笔记提问」只发相对路径 + 问题（agent 自己 `read`），「处理选区」才发选区文本
+- **零构建、单文件 CommonJS**：纯逻辑经 `__internals` 导出供 `node --test`；`require("obsidian")` 失败时只导出纯逻辑。token 存
+  localStorage（`data.json` 在保管库里，可能被同步）
+- **开发回路**：`install.mjs`（不需要 CDP）、`dev.mjs`（经 CDP 热加载 + 在真实 Obsidian 里跑断言：`check` 覆盖加载 / 状态栏 /
+  命令 / 面板 / 绑定不改当前会话 / 工具往返 / 审批 / 上下文命令）；验证记录见 `docs/OBSIDIAN-PLUGIN-VERIFY.md`
 
 ### UI 增量渲染（PR #31）
 

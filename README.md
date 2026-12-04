@@ -108,6 +108,44 @@ sidecar 调参（`data/host.json` 的 `judge.sidecar` 段）：`probeTimeoutMs`�
 - **专注模式**：收起侧栏、收窄为阅读列宽
 - SSE 断线自动重连（daemon 热重启后视图无缝恢复）
 
+## Obsidian 插件（桌面端，薄客户端）
+
+把一个保管库接到本机常驻的 host daemon：在 Obsidian 里提问、看 agent 干活（工具卡片 / 走秒 / 流式）、批准危险命令、把回答插回笔记。
+插件**不含 agent 逻辑、不碰数据库、不复制模型配置**——持久会话、工具、审批闸门、体检、可观测全部继承 host。
+
+- **与 Web UI 并行隔离**：一个保管库对应 host 的一个会话（默认 `obsidian-<保管库名>`，`cwd` = 保管库路径）。插件只使用这个会话，
+  **不读也不改 daemon 的「当前会话」**：Web UI 怎么切会话不影响插件，插件提问 / 绑定也不会让 Web UI 跳会话。两边不互设跳转入口，
+  只共享 daemon 本身（持久化、模型配置、审批闸门）；各会话的运行态与体检记录各归各
+- **面板**：对话尾部（默认 60 条，可「显示更早」）、markdown 渲染、工具卡片（命令 / 路径 / 状态 / 走秒 / 多久没输出 / 输出尾巴）、
+  流式回答、待批清单（批准并继续 / 拒绝）。输入区：Enter 发送（忙时排队）、Shift+Enter 换行、Cmd/Ctrl+Enter 转向、「中止」
+- **上下文命令**：「Pi：就当前笔记提问…」（只发相对路径 + 问题，agent 自己读笔记）、「Pi：处理选区…」、
+  「Pi：把最后一条回答插入当前笔记」；回答气泡上的「复制 / 插入到当前笔记」；输入区「📎 插入当前笔记路径」
+- **通知**：run 完成（回答预览，点击打开面板）、等待审批（通知里直接「批准并继续 / 拒绝」）、异常结束（用户主动的中止不打扰）
+- **审批只看本会话**：待批条目按所属任务 → 会话归属，别的会话（比如 Web UI 正在用的）的待批不会出现在这里
+
+### 安装
+
+```bash
+node tools/obsidian-plugin/install.mjs <保管库路径>                 # 复制插件文件 + 加入已启用列表
+node tools/obsidian-plugin/install.mjs <保管库路径> --port 7699    # daemon 不在 7600 时：同时写入 daemon 地址
+```
+
+然后在 Obsidian 里重载（Cmd/Ctrl+R）。状态栏出现「Pi：…」，命令面板搜「Pi」。daemon 设了 `PI_DURABLE_TOKEN` 的话，在插件设置里
+填访问令牌（存 localStorage，不写进保管库——`data.json` 可能被同步出去）。若保管库开着受限模式（设置 → 第三方插件），先关闭；
+安装脚本会在保管库此前没有 `community-plugins.json` 时提示。首次使用时插件会为保管库创建会话（不改变 daemon 的当前会话），
+也可用命令「Pi：绑定本保管库的会话」。零构建、单文件 CommonJS（`main.js`），仅桌面端。
+
+### 设计决定与限制
+
+- **上下文传路径不传全文**：「就当前笔记提问」只发相对路径 + 问题，由 agent 用 `read` 读；「处理选区」才把选区文本发出去
+- **`.obsidian/` 保护**：会话 cwd 是保管库时，host 的 `host-vault-guard` 禁止 agent 的 `write` / `edit` 落在 `.obsidian/` 下，
+  bash 里明显的写 / 删 `.obsidian/` 也会被拦（`PI_DURABLE_VAULT_GUARD`，默认开）
+- **建议 `guard.mode = block`**（host.json）：危险命令挂起等待，在 Obsidian 的通知 / 面板里批准后自动继续；`flag` 模式只记不拦，
+  插件的审批界面就没有用武之地
+- **建议开启「文件恢复」**（Obsidian 核心插件）：agent 直接改笔记，需要回退时有快照可依
+- SSE 需要 daemon 放行 `app://obsidian.md` 来源（默认已放行）；连不上时插件退回轮询。开发回路与真实 Obsidian 验证记录见
+  `docs/OBSIDIAN-PLUGIN-VERIFY.md`；`node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699` 在真实 Obsidian 里跑整套断言
+
 ## CLI
 
 daemon 运行时自动转发到 daemon（单写者锁不冲突）；未运行时本地直连存储：
