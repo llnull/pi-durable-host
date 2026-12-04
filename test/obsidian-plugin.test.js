@@ -227,3 +227,18 @@ test("上下文与通知（issue #179）：提问 / 选区文案、最后回答�
 	assert.deepEqual(I.sessionApprovals({ session: null, pending, tasks }), []);
 	assert.equal(I.sessionStatus({ session, state: null, pending, tasks }).waiting, 1);
 });
+
+test("通知的转移决策：完成 / 异常结束 / 新待批各发一条；用户中止（aborted / reset）既不打扰也不算「回答完成」；通知关则全不发", () => {
+	const base = { prevBusy: true, busy: false, failure: null, prevWaiting: 0, waiting: 0, answer: "答案", firstWaiting: undefined, notify: true };
+	assert.deepEqual(I.transitionNotices(base).map((n) => n.type), ["finished"]);
+	assert.match(I.transitionNotices(base)[0].text, /回答完成：答案/);
+	assert.deepEqual(I.transitionNotices({ ...base, failure: "turn_limit" }).map((n) => [n.type, n.text]), [["failed", "⚠ 本轮以「turn_limit」结束"]]);
+	assert.deepEqual(I.transitionNotices({ ...base, failure: "aborted" }), [], "用户主动的中止：不弹任何通知");
+	assert.deepEqual(I.transitionNotices({ ...base, failure: "reset" }), []);
+	assert.equal(I.transitionNotices({ ...base, answer: null })[0].text, "✅ 回答完成：（无文本回答）");
+	assert.deepEqual(I.transitionNotices({ ...base, prevBusy: false, busy: false }), [], "没经历忙 → 闲不算完成（如面板刚打开）");
+	const w = { command: "rm -rf x" };
+	assert.deepEqual(I.transitionNotices({ ...base, prevBusy: false, busy: true, waiting: 1, firstWaiting: w }).map((n) => [n.kind, n.item]), [["approval", w]]);
+	assert.deepEqual(I.transitionNotices({ ...base, prevBusy: false, busy: true, prevWaiting: 1, waiting: 1 }), [], "待批数没增加不重复通知");
+	assert.deepEqual(I.transitionNotices({ ...base, notify: false, waiting: 1, firstWaiting: w }), []);
+});

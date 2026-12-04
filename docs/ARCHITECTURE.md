@@ -105,8 +105,10 @@ daemon 里「对一个会话的观察」抽象成**流**：watch + transcript �
 的会话，不读也不改 daemon 的「当前会话」，两边不互设跳转入口（见上文「会话视图流」）。
 
 - **状态归插件、视图只负责画**（`PiDurableHostPlugin` 持有 `view` / `clock` / `outputSeen` / `judges` / `approvals` / `stream`，
-  `PiView` 只渲染）：通知要在面板没开时也能触发。流按会话订阅（`GET /api/events?session=X`），一次都没握手成功就退回
-  每 5s 轮询 `/api/state?session=`；待批清单没有帧，按 5s（忙 / 有待批）/ 15s（空闲）轮询
+  `PiView` 只渲染）：通知要在面板没开时也能触发。流按会话订阅（`GET /api/events?session=X`）；被拒绝（非 200 / 来源未放行，
+  EventSource `CLOSED`、浏览器不会重试）立即退回每 5s 轮询 `/api/state?session=`，连不上两次也退回，握过手后被拒则 5s 后重建；
+  轮询模式下发送成功即记为忙（比轮询间隔短的 run 也要有完成通知）。待批清单没有帧，按 5s（忙 / 有待批）/ 15s（空闲）轮询。
+  通知按钮走正式 API `new Notice(DocumentFragment)`（`addButton` / `messageEl` 是 Unofficial）
 - **帧协议与 Web UI 同源**：`applyFrame` / `groupRuns` / `toolCardModel` / `toolCardHtml` / `elapsedParts` 与 `lib/ui.html` 的
   `applyEvent` / `groupRuns` / `toolCardHtml` / `elapsedParts` 逐条对应，不另造协议；工具走秒的起点来自帧里的 `toolStarted`
   （skew + slots），走秒在本地。已完成轮次按签名复用 DOM，流式期间只重绘末轮

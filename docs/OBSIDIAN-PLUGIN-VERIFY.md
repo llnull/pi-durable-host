@@ -35,12 +35,14 @@
 | 回答可插入笔记 | ✓ | 「把最后一条回答插入当前笔记（光标处）」（编辑器缓冲与保存后的文件都含回答） |
 | 就当前笔记提问得到基于笔记内容的回答；只发路径 | ✓ | 「就当前笔记提问：agent 读了笔记并给出基于内容的回答 — README.md / 标题 asim-rt / 回答 asim-rt」「只发路径 + 问题，笔记正文不在请求里」「工具卡片里有 read」 |
 | 隔离：插件的绑定 / 提问 / 审批不改变 daemon 当前会话；无跳转入口 | ✓ | 「daemon 当前会话仍未变」「两条命令已注册，没有「在 Web UI 中打开」」「面板显示 … 无 Web UI 入口」 |
-| 通知：完成 / 等待审批 / 异常结束 | ✓（异常结束仅单测） | 「通知：回答完成（点击打开面板）」「通知：等待审批」；aborted / reset 不打扰由 `noticeDecision` 单测覆盖 |
-| 处理选区 | ✓（可用性 + 文案） | 「处理选区：有选区时命令可用；无选区时不可用」；文案构造有单测。未做真实往返（见下） |
+| 通知：完成 / 等待审批 | ✓ | 「通知：等待审批（带批准 / 拒绝）」「等待审批的通知里有「批准并继续 / 拒绝」按钮」（点按钮批准 → 命令继续）「通知：回答完成」「轮询模式：…「回答完成」通知（带「打开面板」按钮）到达」 |
+| 通知：异常结束打扰、用户中止不打扰 | ✓ | 把会话 `maxTurns` 压到 1，让需要两轮工具的 run 被上限终止：「异常结束：轮数上限终止 run（turn_limit）→ 通知打扰」；再起一轮长 run 并 `/api/abort`：「用户主动中止（aborted）：不弹任何通知，也不算「回答完成」」。验证中还遇到过一次模型侧的 `model_error`，同样弹了「⚠ 本轮以「model_error」结束」 |
+| 「处理选区」真实往返 | ✓ | 「处理选区：有选区时命令可用、无选区时不可用，命令打开对话框」「请求 = 选区文本 + 要求（带出处路径），得到回答」 |
+| SSE 连不上时的轮询退路 | ✓ | 经阻断代理（REST 原样转发、`/api/events` → 404）重配插件：「SSE 被拒绝 → 退回轮询」「轮询模式：往返完成，视图经轮询更新，面板渲染回答」「恢复地址后回到 SSE」 |
 
-## `dev.mjs check` 全量输出（2026-12-04，37 项）
+## `dev.mjs check` 全量输出（2026-12-04，45 项，连跑两遍一致）
 
-命令：`node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699`（对着开发 daemon；会调模型：三轮 run + 一次审批 + 压缩）。
+命令：`node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699`（对着开发 daemon；会调模型：六轮 run + 一次审批 + 一次中止；脚本自己在 7698 起一个 SSE 阻断代理来触发轮询退路，结束后关掉）。
 
 ```
 ✔ 插件已加载 — asim-rt
@@ -48,7 +50,7 @@
 ✔ 两条命令已注册，没有「在 Web UI 中打开」（插件与 Web UI 并行隔离） — open,bind-session
 ✔ 连接 daemon（协议匹配） — {"ok":true,"session":"obsidian-asim-rt","exists":true,"busy":false,"waiting":false,"waitingCount":0}
 ✔ 面板可打开 — leaves=1
-✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt 显示更早（还有 50 条） 请先用 read 工具阅读笔记 `pdh-insert-test.md`，然后回答下面的问题（只基于笔记内容，笔记里没有的就直说）： 这篇笔记的
+✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt 显示更早（还有 189 条） 输出： pdh-panel-1796363427790 复制 插入到当前笔记 请先用 read 工具阅读笔记 `README.md`，然后回答
 ✔ 保管库会话已存在 — obsidian-asim-rt
 ✔ 绑定 / 刷新状态不改变 daemon 的当前会话 — research → research
 ✔ 会话 cwd = 保管库路径 — /Users/llnull/Workspace/vibe-ws/asim-rt
@@ -67,10 +69,44 @@
 ✔ 就当前笔记提问：agent 读了笔记并给出基于内容的回答 — {"note":"README.md","title":"asim-rt","answer":"asim-rt"}
 ✔ 就当前笔记提问：只发路径 + 问题，笔记正文不在请求里
 ✔ 工具卡片里有 read（agent 自己读笔记）
-✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796362125281","why":"递归删除（rm -r）","blockedAt":"2026-12-04T05:28:48.093Z","judge":{"why":"递归删除（rm -r）","severity":"block"},"
+✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796364772984","why":"递归删除（rm -r）","blockedAt":"2026-12-04T06:12:56.864Z","judge":{"why":"递归删除（rm -r）","severity":"block"},"
 ✔ 面板待批清单列出它（本会话）
 ✔ 状态栏 / 徽标 = 等待审批 — Pi：等待审批 / 等待审批
-✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796362074216 ```","kind":"panel","at":1796362090193},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796362124733},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963621252
+✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796364713802 ```","kind":"panel","at":1796364724437},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796364772342},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963647729
+✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝
+✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796364666988","rm -rf /tmp/pdh-approve-1796364772984"]
+✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 102ms
+✔ 待批清单已清空
+✔ 批准后对应的常驻通知收起 — tracked=0
+✔ 通知：回答完成（点击打开面板） — [{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-1796364772984","kind":"approval","at":1796364776946},{"text":"✅ 回答完成：done","kind":"panel","at":1796364780574}]
+✔ 异常结束：轮数上限终止 run（turn_limit）→ 通知打扰 — {"failReason":"turn_limit","last":{"text":"⚠ 本轮以「turn_limit」结束","kind":"panel","at":1796364783446}}
+✔ 用户主动中止（aborted）：不弹任何通知，也不算「回答完成」 — {"abortReason":"aborted","added":[]}
+✔ 处理选区：有选区时命令可用、无选区时不可用，命令打开对话框 — {"selAvailable":true,"selUnavailable":true,"modal":true,"sel":"# asim-rt"}
+✔ 处理选区：请求 = 选区文本 + 要求（带出处路径），得到回答 — {"ask":"[{\"role\":\"user\",\"content\":\"以下是笔记 `README.md` 里选中的一段：\\n\\n```markdown\\n# asim-rt\\n","answer":"英语"}
+✔ 把最后一条回答插入当前笔记（光标处） — {"buffer":"英语\n# tmp\n","content":"英语\n# tmp\n"}
+✔ 输入区「插入当前笔记路径」按钮
+✔ SSE 被拒绝 → 退回轮询 — {"mode":"poll","state":"poll-ok","detail":"SSE 被拒绝（非 200、content-type 不对或来源未放行）"}
+✔ 轮询模式：往返完成，视图经轮询更新，面板渲染回答 — poll-ok tries=
+✔ 轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达 — {"status":"Pi：空闲","notices":[{"text":"✅ 回答完成：poll-ok-1-1796364798656","kind":"panel","at":1796364802219}]}
+✔ 恢复地址后回到 SSE — {"mode":"sse","state":"open"}
+✔ Obsidian 内检查全部通过
+``` pdh-panel-1796363427790 ```","kind":"panel","at":1796363437531},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796363524305},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963635248
+✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝
+✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796363395689","rm -rf /tmp/pdh-approve-1796363524866"]
+✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 223ms
+✔ 待批清单已清空
+✔ 批准后对应的常驻通知收起 — tracked=0
+✔ 通知：回答完成（点击打开面板） — [{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-1796363524866","kind":"approval","at":1796363530274},{"text":"✅ 回答完成：done","kind":"panel","at":1796363534640}]
+✔ 处理选区：有选区时命令可用、无选区时不可用，命令打开对话框 — {"selAvailable":true,"selUnavailable":true,"modal":true,"sel":"# asim-rt"}
+✔ 处理选区：请求 = 选区文本 + 要求（带出处路径），得到回答 — {"ask":"[{\"role\":\"user\",\"content\":\"以下是笔记 `README.md` 里选中的一段：\\n\\n```markdown\\n# asim-rt\\n","answer":"英语"}
+✔ 把最后一条回答插入当前笔记（光标处） — {"buffer":"英语\n# tmp\n","content":"英语\n# tmp\n"}
+✔ 输入区「插入当前笔记路径」按钮
+✔ SSE 被拒绝 → 退回轮询 — {"mode":"poll","state":"poll-ok","detail":"SSE 被拒绝（非 200、content-type 不对或来源未放行）"}
+✔ 轮询模式：往返完成，视图经轮询更新，面板渲染回答 — poll-ok
+✔ 轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达 — {"status":"Pi：空闲","notices":[{"text":"✅ 回答完成：poll-ok-1796363544730","kind":"panel","at":1796363548291}]}
+✔ 恢复地址后回到 SSE — {"mode":"sse","state":"open"}
+✔ Obsidian 内检查全部通过
+``` pdh-panel-1796362074216 ```","kind":"panel","at":1796362090193},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796362124733},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963621252
 ✔ 批准并继续：woke = delivered（挂起的调用被唤醒） — "delivered"
 ✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 141ms
 ✔ 待批清单已清空
@@ -88,6 +124,8 @@
   check 断言「命令…已注册」）；两个提问命令用 `checkCallback`，没有当前笔记 / 选区时不可用（check 断言）
 - 按键语义（Enter 发送 / Shift+Enter 换行 / Cmd/Ctrl+Enter 转向）、三类通知、审批接口（`POST /api/approve`、`POST /api/approvals/dismiss`）、
   按会话参数的 state / config / abort 与 `main.js` 一致（单测：`keyDecision` / `askBody` / `noticeDecision` / `sessionApprovals`）
+- 通知上的按钮走正式 API：`new Notice(DocumentFragment)`（文字 + 按钮放进片段交给构造函数；运行时确认按片段挂载、按钮可点）。
+  `Notice.addButton` 与 `notice.messageEl` 在 Obsidian Typings 里都标为 Unofficial，没有使用
 - 安装步骤按 README 原样执行成功（见上）
 
 ## 验证过程中发现并修正的问题（真实记录）
@@ -101,10 +139,15 @@
   （`install.mjs` 单测覆盖）
 - `vault.read` 读的是尚未落盘的内容：插入回答的断言改为先看编辑器缓冲、再触发保存后读文件
 - host 侧（#185）：`/api/abort { session }` 少了 `await`；SSE 的 close 处理器捕获了建连时的旧流对象，迁流后断开就不会回收
+- 通知按钮原先挂在 `notice.messageEl` 上（非正式 API）→ 改为把文字和按钮放进 DocumentFragment 交给 `Notice` 构造函数（正式 API）
+- EventSource 被拒绝（非 200 / 来源未放行，`readyState = CLOSED`）时浏览器不会重试，原逻辑等「连续失败两次」永远等不到 → CLOSED 即退回轮询；
+  握过手后被拒（如会话被删后重连拿到 404）则 5s 后重建 EventSource
+- 轮询退路里比轮询间隔（5s）还短的 run 看不到「忙 → 闲」的转移，没有完成通知 → 发送成功即记为忙，下一帧看到空闲就算完成
+- 检查脚本只靠 rAF 重绘来观察「运行中」：Obsidian 窗口被遮挡时 Chromium 暂停 rAF，中间帧全漏 → 每次观察前同步渲染一次
+- **用户中止的 run 会弹「✅ 回答完成」**：失败分支被拒（aborted 不打扰）后落到了完成分支 → 转移 → 通知的决策抽成纯函数
+  `transitionNotices`（有 failure 只走失败分支；单测覆盖 aborted / reset / turn_limit / 完成 / 新待批 / 通知关），检查脚本加了「中止不弹任何通知」的断言
 
 ## 未覆盖 / 已知限制
 
-- 「处理选区」只验证了命令可用性与请求文案构造，没做真实往返（与「就当前笔记提问」是同一条提问链路）
 - 「显示更早」只展开本地已加载的尾部窗口；更早的归档（`/api/entries?before=`）二期再接
-- 通知里的按钮依赖 `Notice.messageEl`，不是公开 API 的稳定部分；Obsidian 升级若变动只需改 `notify()`
-- 只在 macOS + Obsidian 1.15.1 上验证过；SSE 的轮询退路（非 `app://` 来源 / 中间层不发流）只做了代码路径，没有真实触发环境
+- 只在 macOS + Obsidian 1.15.1 上验证过

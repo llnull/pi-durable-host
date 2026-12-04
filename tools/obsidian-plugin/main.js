@@ -378,6 +378,22 @@ function noticeDecision({ type, reason, notify }) {
 	return type === "finished";
 }
 /**
+ * 从上一次到这一次的状态转移要发哪些通知（纯函数）。finished 只在没有 failure 时发——用户主动的 aborted / reset 不打扰，
+ * 也不能被当成「回答完成」；新出现的待批 → 带按钮的常驻通知。
+ */
+function transitionNotices({ prevBusy, busy, failure, prevWaiting, waiting, answer, firstWaiting, notify }) {
+	const out = [];
+	if (prevBusy && !busy) {
+		if (failure) {
+			if (noticeDecision({ type: "failed", reason: failure, notify })) out.push({ kind: "panel", type: "failed", text: `⚠ 本轮以「${failure}」结束` });
+		} else if (noticeDecision({ type: "finished", notify })) {
+			out.push({ kind: "panel", type: "finished", text: `✅ 回答完成：${answer ? answerPreview(answer) : "（无文本回答）"}` });
+		}
+	}
+	if (waiting > prevWaiting && noticeDecision({ type: "waiting", notify })) out.push({ kind: "approval", type: "waiting", text: `⏸ 等待审批：${firstWaiting?.command ?? ""}`, item: firstWaiting });
+	return out;
+}
+/**
  * 本会话的待批：待批条目的 taskId → 任务图节点的 conversationId → 会话的 conversationId。
  * 别的会话（如 Web UI 正在用的）的待批与本插件无关——插件与 Web UI 并行隔离。
  */
@@ -424,9 +440,24 @@ class SessionStream {
 		};
 		this.es.onerror = () => {
 			this.fails++;
+			// readyState 2 = CLOSED：服务端给了非 200 / content-type 不对，或 CORS 被拒——浏览器判定失败、不会重试，只能我们自己决定
+			if (this.es.readyState === 2) {
+				if (this.opened) {
+					// 握过手后被拒（如会话被删后重连拿到 404）：会话可能再被建出来，5s 后重建 EventSource
+					this.opened = false;
+					setTimeout(() => { if (!this.stopped && this.mode === "sse") this.restart(); }, 5000);
+					this.onState("reconnecting");
+				} else this.fallback("SSE 被拒绝（非 200、content-type 不对或来源未放行）");
+				return;
+			}
 			if (!this.opened && this.fails >= 2) this.fallback("SSE 连不上（来源受限或中间层不发流）");
 			else this.onState("reconnecting"); // 握过手的断线：EventSource 自己重连
 		};
+	}
+	/** 重建 EventSource（同一个地址）：会话被删后重建、或服务端换了地址的情况。 */
+	restart() {
+		this.closeEs();
+		this.start();
 	}
 	dispatch(name, ev) {
 		let data;
@@ -1117,7 +1148,8 @@ class PiDurableHostPlugin extends PiPluginBase {
 			session: this.sessionName,
 			onFrame: (name, data) => this.onFrame(name, data),
 			onState: (state, detail) => {
-				this.streamDetail = detail ?? "";
+				// poll-ok / poll-error 不带原因时保留退回轮询的原因（面板上要说明为什么在轮询）
+				if (detail !== undefined || !["poll-ok", "poll-error"].includes(state)) this.streamDetail = detail ?? "";
 				this.streamState = state;
 				this.repaint();
 			},
@@ -1152,7 +1184,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		if (name === "view" || name === "live") applyToolClock(this.clock, data?.toolStarted);
 		if (name === "view" || name === "live") trackOutputSeen(this.outputSeen, this.view?.docs?.["pi.live"]?.tools);
 		if (this.view === before) return;
-		if (name === "live" || name === "docs") this.syncBusy();
+		if (name === "live" || name === "docs" || (name === "view" && this.stream?.mode === "poll")) this.syncBusy(); // 轮询模式只有 view 帧
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?.onPluginFrame?.(name);
 	}
 	/** 视图里的 pi.live.run 变化 → 状态栏 / conn.busy，并做通知的转移检测。 */
@@ -1164,25 +1196,22 @@ class PiDurableHostPlugin extends PiPluginBase {
 		}
 		this.detectTransitions();
 	}
-	/** 哪些事件打扰（noticeDecision）：run 完成（回答预览，点击打开面板）、新出现的待批（带批准 / 拒绝）、非用户主动的结束。 */
+	/** 哪些事件打扰（transitionNotices）：run 完成（回答预览 +「打开面板」）、新出现的待批（带批准 / 拒绝）、非用户主动的结束。 */
 	detectTransitions() {
 		const live = this.view?.docs?.["pi.live"] ?? {};
-		const busy = Boolean(live.run);
-		const failure = live.runFailure?.reason ?? null;
-		const waiting = this.approvals.filter((p) => p.state === "waiting").length;
-		const notify = this.settings.notify !== false;
-		if (this.prev.busy && !busy) {
-			if (noticeDecision({ type: "failed", reason: failure, notify })) this.notify(`⚠ 本轮以「${failure}」结束`, "panel");
-			else if (noticeDecision({ type: "finished", notify })) {
-				const answer = lastAnswer(this.view);
-				this.notify(`✅ 回答完成：${answer ? answerPreview(answer) : "（无文本回答）"}`, "panel");
-			}
-		}
-		if (waiting > this.prev.waiting && noticeDecision({ type: "waiting", notify })) {
-			const item = this.approvals.find((p) => p.state === "waiting");
-			this.notify(`⏸ 等待审批：${item?.command ?? ""}`, "approval", item);
-		}
-		this.prev = { busy, failure, waiting };
+		const waitingItems = this.approvals.filter((p) => p.state === "waiting");
+		const decisions = transitionNotices({
+			prevBusy: this.prev.busy,
+			busy: Boolean(live.run),
+			failure: live.runFailure?.reason ?? null,
+			prevWaiting: this.prev.waiting,
+			waiting: waitingItems.length,
+			answer: lastAnswer(this.view),
+			firstWaiting: waitingItems[0],
+			notify: this.settings.notify !== false,
+		});
+		for (const d of decisions) this.notify(d.text, d.kind, d.item);
+		this.prev = { busy: Boolean(live.run), failure: live.runFailure?.reason ?? null, waiting: waitingItems.length };
 		this.syncApprovalNotices();
 	}
 	/** 待批清单里已经没有的命令，它的常驻通知收起——可能是在面板 / Web UI / CLI 批准或拒绝的。 */
@@ -1196,28 +1225,33 @@ class PiDurableHostPlugin extends PiPluginBase {
 			this.approvalNotices.delete(command);
 		}
 	}
+	/**
+	 * 弹通知。只走正式 API：`new Notice(message: string | DocumentFragment, duration)`——文字和按钮放进 DocumentFragment 交给构造函数
+	 * （运行时确认过按片段挂载、按钮可点）。不用 `addButton` / `messageEl`：它们在 Obsidian Typings 里标为 Unofficial。
+	 */
 	notify(text, kind, item) {
 		if (!obsidian.Notice) return null;
-		const n = new obsidian.Notice(text, kind === "approval" ? 0 : 8000);
-		this.notices.push({ text, kind, at: Date.now() });
-		if (kind === "approval" && item) this.approvalNotices.set(item.command, n);
-		if (this.notices.length > 20) this.notices.shift();
-		const el = n.messageEl ?? null;
-		if (kind === "panel" && el) el.onclick = () => void this.openPanel(); // 点击打开面板
-		if (kind === "approval" && el) {
-			el.addClass("pdh-notice-approval");
-			const row = el.createDiv({ cls: "pdh-approval-btns" });
-			row.createEl("button", { cls: "pdh-btn mod-cta", text: "批准并继续" }).onclick = (ev) => {
+		const frag = document.createDocumentFragment();
+		frag.createSpan({ cls: "pdh-notice-text", text });
+		const button = (label, onClick) => {
+			const b = document.createElement("button");
+			b.className = "notice-cta pdh-notice-btn"; // notice-cta：Obsidian 自己的通知按钮样式
+			b.textContent = label;
+			b.onclick = (ev) => {
 				ev.stopPropagation();
-				n.hide();
-				void this.approve(item.command);
+				onClick();
 			};
-			row.createEl("button", { cls: "pdh-btn", text: "拒绝" }).onclick = (ev) => {
-				ev.stopPropagation();
-				n.hide();
-				void this.dismiss(item.command);
-			};
+			frag.appendChild(b);
+		};
+		if (kind === "panel") button("打开面板", () => void this.openPanel());
+		if (kind === "approval" && item) {
+			button("批准并继续", () => void this.approve(item.command));
+			button("拒绝", () => void this.dismiss(item.command));
 		}
+		const n = new obsidian.Notice(frag, kind === "approval" ? 0 : 8000);
+		this.notices.push({ text, kind, at: Date.now() });
+		if (this.notices.length > 20) this.notices.shift();
+		if (kind === "approval" && item) this.approvalNotices.set(item.command, n);
 		return n;
 	}
 
@@ -1238,7 +1272,10 @@ class PiDurableHostPlugin extends PiPluginBase {
 	async ask(content, { whenBusy = "followUp" } = {}) {
 		if (!this.conn?.exists) await this.bindVaultSession();
 		await this.saveActiveFile();
-		return this.api.post("/api/ask", { session: this.sessionName, content, whenBusy });
+		const r = await this.api.post("/api/ask", { session: this.sessionName, content, whenBusy });
+		// 发送即视为「忙」：轮询退路里比轮询间隔还短的 run，下一帧看到空闲才算一次完成（否则没有完成通知）；SSE 模式下由 live 帧覆盖
+		if (r?.accepted !== false) this.prev.busy = true;
+		return r;
 	}
 	promptNote(file) {
 		new PromptModal(this.app, {
@@ -1386,6 +1423,7 @@ module.exports.__internals = {
 	liveSignature,
 	makeApi,
 	noticeDecision,
+	transitionNotices,
 	normalizeBaseUrl,
 	sessionApprovals,
 	sessionNameFor,
