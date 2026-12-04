@@ -105,3 +105,96 @@ test("连接结论与状态栏文案；SSE 地址按会话订阅、token 走查�
 	assert.equal(I.normalizeBaseUrl(" http://127.0.0.1:7699/// "), "http://127.0.0.1:7699");
 	assert.equal(I.normalizeBaseUrl(""), "http://127.0.0.1:7600");
 });
+
+test("帧应用：首帧之前忽略；view 替换；entries 追加去重；live 只换 pi.live；docs 合并；session 等其余帧不改视图", () => {
+	assert.equal(I.applyFrame(null, "entries", { entries: [] }), null);
+	const v1 = I.applyFrame(null, "view", { conversation: { id: 7 }, docs: { a: 1 }, entries: [{ id: 1, kind: "pi.user" }] });
+	assert.deepEqual(v1.docs, { a: 1 });
+	const v2 = I.applyFrame(v1, "entries", { entries: [{ id: 1, kind: "pi.user" }, { id: 2, kind: "pi.assistant" }] });
+	assert.deepEqual(v2.entries.map((e) => e.id), [1, 2], "与最后一条 id 相同的不重复");
+	const v3 = I.applyFrame(v2, "live", { live: { run: { taskId: 3 } } });
+	assert.deepEqual(v3.docs, { a: 1, "pi.live": { run: { taskId: 3 } } });
+	const v4 = I.applyFrame(v3, "docs", { docs: { b: 2, "pi.live": { run: null } } });
+	assert.deepEqual(v4.docs, { a: 1, b: 2, "pi.live": { run: null } });
+	assert.equal(I.applyFrame(v4, "judge", {}), v4);
+	assert.equal(I.applyFrame(v4, "session", { current: "x" }), v4, "session 帧不改视图（插件只看自己的会话）");
+	assert.deepEqual(v1.entries, [{ id: 1, kind: "pi.user" }], "入参不被改");
+});
+
+test("run 分组（epoch / 转向）、尾部窗口、流式签名", () => {
+	const u = (id, t) => ({ id, kind: "pi.user", model: [{ content: [{ type: "text", text: t }] }] });
+	const a = (id, t) => ({ id, kind: "pi.assistant", model: [{ content: [{ type: "text", text: t }] }] });
+	const tool = (id) => ({ id, kind: "pi.assistant", model: [{ content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } }] }] });
+	const res = (id) => ({ id, kind: "pi.tool-result", model: [{ toolCallId: "c1", toolName: "bash", isError: false, durationMs: 1200, content: [{ type: "text", text: "ok" }] }] });
+	const groups = I.groupRuns([{ id: 9, head: "First entry…", kind: "pi.compaction" }, u(1, "hi"), tool(2), res(3), a(4, "done"), u(5, "more")]);
+	assert.deepEqual(groups.map((g) => g.type), ["epoch", "run", "run"]);
+	assert.equal(groups[1].entries.length, 4);
+	assert.equal(groups[2].steer, false, "前一 run 有最终回答 → 普通提问");
+	const steer = I.groupRuns([u(1, "hi"), tool(2), u(3, "actually")]);
+	assert.equal(steer[1].steer, true, "前一 run 没有最终回答时的 user 条目是转向");
+	assert.deepEqual(I.tailWindow([1, 2, 3, 4, 5], 3), { items: [3, 4, 5], hidden: 2 });
+	assert.deepEqual(I.tailWindow([1, 2], 3), { items: [1, 2], hidden: 0 });
+	assert.equal(I.liveSignature({ run: false }), "");
+	const gen = (t) => I.liveSignature({ run: {}, generation: { attempt: 1, message: { content: [{ type: "text", text: t }] } } });
+	assert.notEqual(gen("a"), gen("ab"));
+	assert.equal(I.isFinalAnswer(a(1, "x")), true);
+	assert.equal(I.isFinalAnswer(tool(1)), false);
+});
+
+test("工具卡片：状态 / 时长 / 命令摊开 / 输出尾巴 / 走秒，动态文本全部转义", () => {
+	const now = Date.now();
+	const ctx = { clock: { skew: 0, started: { c1: now - 65_000 } }, outputSeen: new Map(), now };
+	const call = { type: "toolCall", id: "c1", name: "bash", arguments: { command: "echo <b>&'\"" } };
+	const running = I.toolCardModel(call, null, { callId: "c1", name: "bash", status: "running", output: "" }, ctx);
+	assert.equal(running.status, "running");
+	assert.equal(running.elapsed[0], "已运行 1m05s");
+	assert.ok(running.elapsed.includes("1m05s无输出"), running.elapsed.join("|"));
+	const html = I.toolCardHtml(running);
+	assert.ok(html.includes('class="tool-card running"') && html.includes("tc-elapsed") && html.includes("⏳ 已启动，尚无输出"));
+	assert.ok(!html.includes("<b>"), "命令里的 HTML 被转义");
+	assert.ok(html.includes("echo &lt;b&gt;&amp;&#39;&quot;"));
+	const failed = I.toolCardModel(call, { id: 3, kind: "pi.tool-result", data: { diagnostics: [{ message: "exit 1 <x>" }] }, model: [{ isError: true, durationMs: 850, content: [{ type: "text", text: "y".repeat(2500) }] }] }, null, ctx);
+	assert.equal(failed.status, "err");
+	assert.equal(failed.durationMs, 850);
+	assert.ok(failed.output.startsWith("…\n") && failed.output.length <= 2002);
+	const h2 = I.toolCardHtml(failed);
+	assert.ok(h2.includes("❌ 出错 · 850ms") && !h2.includes("tc-elapsed") && h2.includes("⚠ exit 1 &lt;x&gt;"));
+	const write = I.toolCardModel({ id: "c9", name: "write", arguments: { path: "/v/a.md", content: "x" } }, null, null, ctx);
+	assert.equal(write.path, "/v/a.md");
+	assert.equal(write.status, "");
+	assert.ok(I.toolCardHtml(write).includes("📄 /v/a.md"));
+});
+
+test("走秒钟：输出最近变长（approx 带 ≥）、bash 上限、skew；握手问题；按键决策与请求体", () => {
+	const now = 1_000_000;
+	const clock = { skew: 0, started: { c1: now - 4_000 } };
+	const seen = new Map();
+	I.trackOutputSeen(seen, [{ callId: "c1", output: "partial" }], now);
+	assert.deepEqual(seen.get("c1"), { len: 7, at: now, approx: true }, "加载时已有输出：从现在起算");
+	I.trackOutputSeen(seen, [{ callId: "c1", output: "partial!" }], now + 1500);
+	assert.deepEqual(seen.get("c1"), { len: 8, at: now + 1500, approx: false });
+	const p = I.elapsedParts({ callId: "c1", name: "bash", status: "running", output: "partial!" }, { timeout: 260 }, clock, seen, now + 1500 + 3100);
+	assert.deepEqual(p, ["已运行 8s", "3s无输出", "上限 4m20s"], "输出变长后从那一刻起算，不带 ≥");
+	assert.deepEqual(I.elapsedParts({ callId: "c1", name: "bash", status: "running", output: "partial" }, {}, clock, new Map([["c1", { len: 7, at: now, approx: true }]]), now + 3100), ["已运行 7s", "≥3s无输出"], "加载时已有输出：只能从现在起算，带 ≥");
+	I.trackOutputSeen(seen, [], now + 2000);
+	assert.equal(seen.size, 0, "不在槽里的清掉");
+	assert.deepEqual(I.elapsedParts({ callId: "c1", name: "bash", status: "running", output: "" }, {}, clock, seen, now + 4000), ["已运行 8s", "8s无输出"]);
+	assert.deepEqual(I.elapsedParts({ callId: "nope", name: "bash", status: "running", output: "" }, {}, clock, seen, now), [], "没有起点信息就不显示");
+	const c2 = I.applyToolClock({ skew: 0, started: {} }, { now: now + 100, slots: { c2: now - 10 } }, now);
+	assert.equal(c2.skew, 100);
+	assert.equal(c2.started.c2, now - 10);
+	assert.equal(I.fmtDur(850), "850ms");
+	assert.equal(I.fmtDur(65_000), "1m05s");
+	assert.equal(I.handshakeIssue({ proto: 2, session: "s" }, "s"), null);
+	assert.match(I.handshakeIssue({ proto: 3 }, "s"), /v3/);
+	assert.match(I.handshakeIssue({ proto: 2, session: "other" }, "s"), /other/);
+	assert.match(I.handshakeIssue(null, "s"), /格式/);
+	assert.equal(I.keyDecision({ key: "Enter", shiftKey: false, metaOrCtrl: false }), "send");
+	assert.equal(I.keyDecision({ key: "Enter", shiftKey: true, metaOrCtrl: false }), "newline");
+	assert.equal(I.keyDecision({ key: "Enter", shiftKey: false, metaOrCtrl: true }), "steer");
+	assert.equal(I.keyDecision({ key: "a", shiftKey: false, metaOrCtrl: false }), "none");
+	assert.deepEqual(I.askBody({ content: "x", decision: "send", busy: true, session: "s" }), { session: "s", content: "x", whenBusy: "followUp" });
+	assert.deepEqual(I.askBody({ content: "x", decision: "steer", busy: true, session: "s" }), { session: "s", content: "x", whenBusy: "steer" });
+	assert.equal(I.askBody({ content: "x", decision: "steer", busy: false, session: "s" }).whenBusy, "followUp", "不忙时转向等同发送");
+	assert.equal(I.sessionStateUrl("s", false), "/api/state?session=s");
+});

@@ -142,6 +142,33 @@ if (cmd === "install") {
 			check("重复绑定幂等（不再创建 / 改 cwd）", again.name === bound.name);
 			const status = P.statusItem?.textContent ?? "";
 			check("状态栏文案", /Pi：(空闲|运行中|等待审批)/.test(status), status);
+			// 面板往返（issue #178）：在本保管库会话里跑一轮含工具调用的 run（会真的调模型）
+			const leaf = app.workspace.getLeavesOfType("pi-durable-host-panel")[0];
+			const V = leaf?.view;
+			check("面板连上按会话的流（SSE）", V?.stream?.mode === "sse" && V?.view?.conversation?.id != null, JSON.stringify({ mode: V?.stream?.mode, state: V?.streamState, conv: V?.view?.conversation?.id }));
+			const marker = "pdh-panel-" + Date.now();
+			V.textarea.value = "用 bash 工具执行 echo " + marker + " && sleep 4，然后把输出原样告诉我，不要做别的。";
+			await V.send("send");
+			let card = null, sawRunning = false, sawStreaming = false, sawElapsed = "";
+			for (let i = 0; i < 400; i++) {
+				await sleep(100);
+				const cards = V.contentEl.querySelectorAll(".tool-card");
+				if (cards.length) {
+					card = cards[cards.length - 1];
+					if (card.classList.contains("running")) { sawRunning = true; sawElapsed = card.querySelector(".tc-elapsed")?.textContent ?? ""; }
+				}
+				if (V.contentEl.querySelector(".pdh-streaming")) sawStreaming = true;
+				const done = card && !V.view?.docs?.["pi.live"]?.run && (V.view?.entries ?? []).some((e) => e.kind === "pi.assistant" && JSON.stringify(e.model ?? []).includes(marker));
+				if (done) break;
+			}
+			const tcStatus = card?.querySelector(".tc-status")?.textContent ?? "";
+			check("工具卡片：运行中 → 完成，完成后带耗时", card && card.classList.contains("ok") && /✅ 完成 · \\d/.test(tcStatus), tcStatus || "no card");
+			check("工具卡片：运行中走秒 + 无输出", sawRunning && /已运行 \\d+s · ≥?\\d+s无输出/.test(sawElapsed), sawElapsed);
+			check("工具卡片：命令摊开 + 输出尾巴", /echo pdh-panel-/.test(card?.querySelector(".tc-cmd")?.textContent ?? "") && (card?.querySelector(".tc-out")?.textContent ?? "").includes(marker));
+			check("流式文本区出现过", sawStreaming);
+			check("助手最终回答已渲染（markdown）", [...V.contentEl.querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(marker)));
+			check("输入区回到空闲（中止 / 转向禁用）", V.abortBtn.disabled === true && V.steerBtn.disabled === true);
+			check("daemon 当前会话仍未变", (await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json()).current === before.current);
 			for (const leaf of app.workspace.getLeavesOfType("pi-durable-host-panel")) leaf.detach();
 			P.settings.baseUrl = originalBase; P.reconfigure();
 		}
