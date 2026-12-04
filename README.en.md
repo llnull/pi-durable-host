@@ -146,7 +146,8 @@ desktop only.
 - **Recommend `guard.mode = block`** (host.json): dangerous commands suspend until approved in Obsidian, then continue automatically;
   in `flag` mode they are only logged and the plugin's approval UI has nothing to do
 - **Recommend enabling File Recovery** (core plugin): the agent edits notes directly; snapshots make rollback possible
-- SSE needs the daemon to allow the `app://obsidian.md` origin (default); if SSE cannot connect the plugin falls back to polling.
+- SSE needs the daemon to allow the `app://obsidian.md` origin (default); if SSE cannot connect the plugin falls back to polling (every 5s) and retries SSE every 60s.
+  The daemon must run the current code (per-session endpoints): on an older daemon the cwd set at bind time lands on the *current* session instead.
   Dev loop and the real-Obsidian verification record: `docs/OBSIDIAN-PLUGIN-VERIFY.md`;
   `node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699` runs the full assertion suite inside real Obsidian
 
