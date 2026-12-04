@@ -50,7 +50,7 @@
 ✔ 两条命令已注册，没有「在 Web UI 中打开」（插件与 Web UI 并行隔离） — open,bind-session
 ✔ 连接 daemon（协议匹配） — {"ok":true,"session":"obsidian-asim-rt","exists":true,"busy":false,"waiting":false,"waitingCount":0}
 ✔ 面板可打开 — leaves=1
-✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt 显示更早（还有 189 条） 输出： pdh-panel-1796363427790 复制 插入到当前笔记 请先用 read 工具阅读笔记 `README.md`，然后回答
+✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt 显示更早（还有 211 条） 💭 思考过程 🛠 bash ✅ 完成 · 70ms rm -rf /tmp/pdh-approve-1796363903604 done 
 ✔ 保管库会话已存在 — obsidian-asim-rt
 ✔ 绑定 / 刷新状态不改变 daemon 的当前会话 — research → research
 ✔ 会话 cwd = 保管库路径 — /Users/llnull/Workspace/vibe-ws/asim-rt
@@ -69,10 +69,28 @@
 ✔ 就当前笔记提问：agent 读了笔记并给出基于内容的回答 — {"note":"README.md","title":"asim-rt","answer":"asim-rt"}
 ✔ 就当前笔记提问：只发路径 + 问题，笔记正文不在请求里
 ✔ 工具卡片里有 read（agent 自己读笔记）
-✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796364772984","why":"递归删除（rm -r）","blockedAt":"2026-12-04T06:12:56.864Z","judge":{"why":"递归删除（rm -r）","severity":"block"},"
+✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796365325606","why":"递归删除（rm -r）","blockedAt":"2026-12-04T06:22:08.007Z","judge":{"why":"递归删除（rm -r）","severity":"block"},"
 ✔ 面板待批清单列出它（本会话）
 ✔ 状态栏 / 徽标 = 等待审批 — Pi：等待审批 / 等待审批
-✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796364713802 ```","kind":"panel","at":1796364724437},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796364772342},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963647729
+✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796365258565 ```","kind":"panel","at":1796365269729},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796365325022},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963653256
+✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝
+✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796364772984","rm -rf /tmp/pdh-approve-1796365325606"]
+✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 151ms
+✔ 待批清单已清空
+✔ 批准后对应的常驻通知收起 — tracked=0
+✔ 通知：回答完成（点击打开面板） — [{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-1796365325606","kind":"approval","at":1796365328138},{"text":"✅ 回答完成：done","kind":"panel","at":1796365330453}]
+✔ 异常结束：轮数上限终止 run（turn_limit）→ 通知打扰 — {"failReason":"turn_limit","last":{"text":"⚠ 本轮以「turn_limit」结束","kind":"panel","at":1796365333362}}
+✔ 用户主动中止（aborted）：不弹任何通知，也不算「回答完成」 — {"abortReason":"aborted","added":[]}
+✔ 处理选区：有选区时命令可用、无选区时不可用，命令打开对话框 — {"selAvailable":true,"selUnavailable":true,"modal":true,"sel":"# asim-rt"}
+✔ 处理选区：请求 = 选区文本 + 要求（带出处路径），得到回答 — {"ask":"[{\"role\":\"user\",\"content\":\"以下是笔记 `README.md` 里选中的一段：\\n\\n```markdown\\n# asim-rt\\n","answer":"英语"}
+✔ 把最后一条回答插入当前笔记（光标处） — {"buffer":"英语\n# tmp\n","content":"英语\n# tmp\n"}
+✔ 输入区「插入当前笔记路径」按钮
+✔ SSE 被拒绝 → 退回轮询 — {"mode":"poll","state":"poll-ok","detail":"SSE 被拒绝（非 200、content-type 不对或来源未放行）"}
+✔ 轮询模式：往返完成，视图经轮询更新，面板渲染回答 — poll-ok tries=
+✔ 轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达 — {"status":"Pi：空闲","notices":[{"text":"✅ 回答完成：poll-ok-1-1796365343532","kind":"panel","at":1796365352142}]}
+✔ 恢复地址后回到 SSE — {"mode":"sse","state":"open"}
+✔ Obsidian 内检查全部通过
+``` pdh-panel-1796364713802 ```","kind":"panel","at":1796364724437},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796364772342},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17963647729
 ✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝
 ✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796364666988","rm -rf /tmp/pdh-approve-1796364772984"]
 ✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 102ms
@@ -144,6 +162,10 @@
   握过手后被拒（如会话被删后重连拿到 404）则 5s 后重建 EventSource
 - 轮询退路里比轮询间隔（5s）还短的 run 看不到「忙 → 闲」的转移，没有完成通知 → 发送成功即记为忙，下一帧看到空闲就算完成
 - 检查脚本只靠 rAF 重绘来观察「运行中」：Obsidian 窗口被遮挡时 Chromium 暂停 rAF，中间帧全漏 → 每次观察前同步渲染一次
+- **线上事故（真实记录）**：用户第一次在插件里提问时，线上 daemon 还是旧代码（没有按会话的接口）：绑定时的 cwd 改动落到了「当前会话」`research` 上
+  （审计条目 61421：`…/pi-durable-host/workspace → …/asim-rt`），插件自己的会话没设上 cwd，agent 在默认工作区找不到笔记、答「文件不存在」。
+  处置：线上 daemon 热重启到当前代码（空闲时）；`research` 的 cwd 按审计记录恢复；插件重新绑定（按会话设 cwd）；插件对线上走 SSE。
+  教训进了 README：daemon 必须是当前代码。顺带发现轮询退路是单行道（daemon 升级后回不到 SSE）→ 每 60s 重试 SSE（单测 + 真实环境各验一次）
 - **用户中止的 run 会弹「✅ 回答完成」**：失败分支被拒（aborted 不打扰）后落到了完成分支 → 转移 → 通知的决策抽成纯函数
   `transitionNotices`（有 failure 只走失败分支；单测覆盖 aborted / reset / turn_limit / 完成 / 新待批 / 通知关），检查脚本加了「中止不弹任何通知」的断言
 

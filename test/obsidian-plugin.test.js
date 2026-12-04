@@ -242,3 +242,71 @@ test("通知的转移决策：完成 / 异常结束 / 新待批各发一条；�
 	assert.deepEqual(I.transitionNotices({ ...base, prevBusy: false, busy: true, prevWaiting: 1, waiting: 1 }), [], "待批数没增加不重复通知");
 	assert.deepEqual(I.transitionNotices({ ...base, notify: false, waiting: 1, firstWaiting: w }), []);
 });
+
+test("SessionStream：SSE 被拒绝（CLOSED）立即退回轮询；轮询期间每 60s 重试一次 SSE；重试成功回到流式；stop 后关闭", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const created = [];
+	class FakeEventSource {
+		constructor(url) {
+			this.url = url;
+			this.readyState = 0;
+			created.push(this);
+			setTimeout(() => {
+				// 第 1 次：被拒绝（CLOSED）；第 2 次：握手成功
+				if (created.length === 1) {
+					this.readyState = 2;
+					this.onerror?.();
+				} else {
+					this.readyState = 1;
+					this.onopen?.();
+				}
+			}, 1);
+		}
+		addEventListener() {}
+		close() {
+			this.closed = true;
+		}
+	}
+	const polls = [];
+	const frames = [];
+	const states = [];
+	const stream = new I.SessionStream({
+		EventSource: FakeEventSource,
+		fetchJson: async (path) => {
+			polls.push(path);
+			return { view: { entries: [{ id: polls.length }] } };
+		},
+		baseUrl: "http://127.0.0.1:7600",
+		token: "",
+		session: "obsidian-v",
+		onFrame: (name, data) => frames.push([name, data]),
+		onState: (state, detail) => states.push([state, detail]),
+	});
+	stream.start();
+	t.mock.timers.tick(10);
+	assert.equal(stream.mode, "poll", "CLOSED → 立即退回轮询（不等第二次失败）");
+	assert.match(states.at(-1)[1], /被拒绝/);
+	assert.equal(created[0].url, "http://127.0.0.1:7600/api/events?session=obsidian-v");
+	await new Promise((r) => setImmediate(r)); // 首次轮询完成、下一次定时器已排上
+	for (let i = 0; i < 5; i++) {
+		t.mock.timers.tick(5000);
+		await new Promise((r) => setImmediate(r)); // 冲刷轮询链路里的 await
+	}
+	assert.equal(polls.length, 6, "首次立即轮询一次，之后每 5s 一次");
+	assert.ok(polls.every((p) => p === "/api/state?session=obsidian-v"), "轮询拉全量视图");
+	assert.equal(frames.filter(([n]) => n === "view").length, 6);
+	for (let i = 0; i < 7; i++) {
+		t.mock.timers.tick(5000);
+		await new Promise((r) => setImmediate(r)); // 冲刷轮询链路里的 await
+	}
+	t.mock.timers.tick(10);
+	assert.equal(created.length, 2, "第 12 次轮询后重建 EventSource");
+	assert.equal(stream.mode, "sse");
+	assert.equal(stream.opened, true);
+	assert.ok(states.some(([s]) => s === "open"));
+	const pollsBefore = polls.length;
+	t.mock.timers.tick(60_000);
+	assert.equal(polls.length, pollsBefore, "回到流式后不再轮询");
+	stream.stop();
+	assert.equal(created[1].closed, true);
+});

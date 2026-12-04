@@ -152,6 +152,7 @@ function statusText({ connected, busy, waiting }) {
 /** SSE 的事件名全集（服务端都是命名事件，EventSource 要逐个 addEventListener）。 */
 const FRAME_EVENTS = ["session", "view", "entries", "docs", "live", "judge", "report", "screen", "approvals", "stream"];
 const TAIL_LIMIT = 60; // 默认只渲染尾部这么多条（「显示更早」每次再加这么多）
+const SSE_RETRY_EVERY = 12; // 轮询退路里每 12 次轮询（60s）重试一次 SSE：退路不是单行道
 
 /**
  * 把一条 SSE 帧应用到视图上（纯函数：返回新视图，不改入参）。view 之外的帧（judge / report / …）不改视图，原样返回。
@@ -471,10 +472,20 @@ class SessionStream {
 	fallback(reason) {
 		if (this.mode === "poll" || this.stopped) return;
 		this.mode = "poll";
+		this.polls = 0;
 		this.closeEs();
 		this.onState("poll", reason);
 		const tick = async () => {
 			if (this.stopped) return;
+			// daemon 升级 / 来源放行后要能回到流式：定时重试 SSE；再被拒就再退回轮询
+			if (++this.polls % SSE_RETRY_EVERY === 0) {
+				this.mode = "sse";
+				this.opened = false;
+				this.fails = 0;
+				this.onState("reconnecting", "重试 SSE");
+				this.start();
+				return;
+			}
 			try {
 				const state = await this.fetchJson(sessionStateUrl(this.session, false));
 				if (this.stopped) return;
@@ -1429,6 +1440,8 @@ module.exports.__internals = {
 	sessionNameFor,
 	sessionStateUrl,
 	sessionStatus,
+	SSE_RETRY_EVERY,
+	SessionStream,
 	slugForVault,
 	statusText,
 	tailWindow,

@@ -143,7 +143,8 @@ node tools/obsidian-plugin/install.mjs <保管库路径> --port 7699    # daemon
 - **建议 `guard.mode = block`**（host.json）：危险命令挂起等待，在 Obsidian 的通知 / 面板里批准后自动继续；`flag` 模式只记不拦，
   插件的审批界面就没有用武之地
 - **建议开启「文件恢复」**（Obsidian 核心插件）：agent 直接改笔记，需要回退时有快照可依
-- SSE 需要 daemon 放行 `app://obsidian.md` 来源（默认已放行）；连不上时插件退回轮询。开发回路与真实 Obsidian 验证记录见
+- SSE 需要 daemon 放行 `app://obsidian.md` 来源（默认已放行）；连不上时插件退回轮询（每 5s），之后每 60s 重试 SSE。daemon 要是 1.6 之前的版本（没有按会话的接口），
+  绑定时的 cwd 会落到「当前会话」上——先把 daemon 升到当前代码再用插件。开发回路与真实 Obsidian 验证记录见
   `docs/OBSIDIAN-PLUGIN-VERIFY.md`；`node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699` 在真实 Obsidian 里跑整套断言
 
 ## CLI
