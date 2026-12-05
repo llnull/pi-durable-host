@@ -153,7 +153,7 @@ Then reload Obsidian (Cmd/Ctrl+R). A "Pi: …" item appears in the status bar; s
 synced). Restricted mode (Settings → Community plugins) must be off; the installer warns when the vault had no
 `community-plugins.json` before. On first use the plugin creates the vault's session (without changing the daemon's current
 session); the command "Pi: bind this vault's session" does the same explicitly. Zero build, single CommonJS file (`main.js`),
-desktop only.
+desktop only. Versions and changes: `tools/obsidian-plugin/CHANGELOG.md` (currently 0.2.0).
 
 ### Design decisions & limits
 

@@ -1,5 +1,6 @@
 {
 	"name": "pi-durable-host-obsidian-plugin",
+	"version": "0.2.0",
 	"private": true,
 	"type": "commonjs",
 	"description": "Pi Durable Host 的 Obsidian 插件源码（零构建：main.js 是 CommonJS 单文件；本文件只为让 node --test 按 CommonJS 加载它）"
