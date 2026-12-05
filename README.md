@@ -148,7 +148,8 @@ node tools/obsidian-plugin/install.mjs <保管库路径> --port 7699    # daemon
 然后在 Obsidian 里重载（Cmd/Ctrl+R）。状态栏出现「Pi：…」，命令面板搜「Pi」。daemon 设了 `PI_DURABLE_TOKEN` 的话，在插件设置里
 填访问令牌（存 localStorage，不写进保管库——`data.json` 可能被同步出去）。若保管库开着受限模式（设置 → 第三方插件），先关闭；
 安装脚本会在保管库此前没有 `community-plugins.json` 时提示。首次使用时插件会为保管库创建会话（不改变 daemon 的当前会话），
-也可用命令「Pi：绑定本保管库的会话」。零构建、单文件 CommonJS（`main.js`），仅桌面端。
+也可用命令「Pi：绑定本保管库的会话」。零构建、单文件 CommonJS（`main.js`），仅桌面端。版本与变更见
+`tools/obsidian-plugin/CHANGELOG.md`（当前 0.2.0）。
 
 ### 设计决定与限制
 
