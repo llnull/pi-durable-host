@@ -71,8 +71,6 @@
 .pdh-approval-why { color: var(--text-muted); }
 .pdh-approval-cmd { max-height: 160px; overflow: auto; }
 .pdh-approval-btns { display: flex; gap: 6px; margin-top: 4px; }
-.pdh-actions { display: flex; gap: 6px; justify-content: flex-end; margin: -2px 0 2px; }
-.pdh .pdh-actions .pdh-btn { font-size: var(--font-ui-smaller); padding: 0 var(--size-4-2); }
 .pdh-prompt { min-width: 360px; }
 .pdh-prompt h4 { margin: 0 0 6px; }
 .pdh-notice-text { display: inline-block; margin-right: 8px; }
@@ -96,9 +94,16 @@
 .pdh-palette-src { color: var(--text-faint); font-size: var(--font-ui-smaller); }
 
 /* diff 与回滚（issue #203） */
+.pdh .pdh-actions { display: flex; gap: 6px; justify-content: flex-end; margin: 2px 0; }
+.pdh .pdh-actions .pdh-btn { font-size: var(--font-ui-smaller); padding: 0 var(--size-4-2); }
+
 .pdh .tc-diff { margin: 4px 0; border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); background: var(--background-secondary); max-height: 320px; overflow: auto; font-family: var(--font-monospace); font-size: var(--font-ui-smaller); }
 .pdh .dl { padding: 0 8px; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .pdh .dl.add { background: rgba(var(--color-green-rgb), 0.16); color: var(--text-normal); }
 .pdh .dl.del { background: rgba(var(--color-red-rgb), 0.16); color: var(--text-normal); }
 .pdh .dl.ctx { color: var(--text-muted); }
 .pdh .dl.meta { color: var(--text-faint); border-top: 1px dashed var(--background-modifier-border); margin-top: 2px; padding-top: 2px; }
+
+/* Obsidian 全局 user-select: none，只给它自己的内容区开 text——面板里的对话、待批、说明、命令面板要能选中拷贝 */
+.pdh .pdh-transcript, .pdh .pdh-transcript *, .pdh .pdh-approvals, .pdh .pdh-approvals *, .pdh .pdh-bind, .pdh .pdh-sub, .pdh .pdh-archive, .pdh .pdh-archive *, .pdh .pdh-palette, .pdh .pdh-palette * { user-select: text; -webkit-user-select: text; }
+.pdh button, .pdh .pdh-approval-btns * { user-select: none; -webkit-user-select: none; }

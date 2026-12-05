@@ -420,12 +420,16 @@ function editTarget(call, resultEntry) {
 	const ts = Number.isFinite(callTs) && callTs > 0 ? callTs : Number(result.timestamp ?? resultEntry.model?.[0]?.timestamp);
 	return { path, beforeTs: Number.isFinite(ts) && ts > 0 ? ts : null, diff: typeof result.details?.diff === "string" ? result.details.diff : null, diffRows: typeof result.details?.diff === "string" ? diffRows(result.details.diff) : [] };
 }
-/** 快照里挑「编辑前最近的一份」：限定 path，ts ≤ beforeTs 的最大者；beforeTs 未知时挑最新一份。 */
-function pickSnapshot(records, beforeTs, path = null) {
+/**
+ * 快照里挑「编辑前最近的一份」：限定 path，ts ≤ beforeTs 的最大者；beforeTs 未知时挑最新一份。
+ * 跳过与当前内容相同的快照（excludeContent）：回滚到一样的内容没有意义——同名文件被删后重建时，旧快照会留着，最新的一份可能就是「改后」的样子。
+ */
+function pickSnapshot(records, beforeTs, path = null, { excludeContent = null } = {}) {
 	let best = null;
 	for (const r of records ?? []) {
 		if (!r || typeof r.path !== "string" || typeof r.data !== "string" || !Number.isFinite(Number(r.ts))) continue;
 		if (path !== null && r.path !== path) continue;
+		if (excludeContent !== null && r.data === excludeContent) continue;
 		if (beforeTs != null && Number(r.ts) > beforeTs) continue;
 		if (!best || Number(r.ts) > Number(best.ts)) best = r;
 	}
@@ -544,6 +548,10 @@ function mergeArchive(archive, page) {
 	const have = new Set((archive?.entries ?? []).map((e) => e.id));
 	const fresh = items.filter((e) => !have.has(e.id));
 	return { ...archive, entries: [...fresh, ...(archive?.entries ?? [])], hasMore: Boolean(page?.hasMore), loading: false };
+}
+/** 归档状态指纹（条数 / hasMore / loading）：区块缓存的签名。 */
+function archiveSig(archive) {
+	return archive ? `${archive.entries.length}:${archive.hasMore}:${archive.loading}` : "none";
 }
 /** 下一次分页的 before：已加载归档的首条 id，没有就是边界。 */
 function archiveNextBefore(archive) {
@@ -829,27 +837,6 @@ class ConfirmModal extends (obsidian ? obsidian.Modal : class {}) {
 	}
 }
 
-/** 复制到剪贴板：优先 Clipboard API，受限时退回 execCommand。 */
-async function copyText(text) {
-	try {
-		await navigator.clipboard.writeText(text);
-		return true;
-	} catch {}
-	try {
-		const ta = document.createElement("textarea");
-		ta.value = text;
-		ta.style.position = "fixed";
-		ta.style.opacity = "0";
-		document.body.appendChild(ta);
-		ta.select();
-		const ok = document.execCommand("copy");
-		ta.remove();
-		return ok;
-	} catch {
-		return false;
-	}
-}
-
 /** 面板：连接与绑定 + 待批清单 + 对话尾部（SSE 驱动）+ 输入区。只看本保管库会话，与 Web UI 并行隔离。状态归插件（PiDurableHostPlugin），这里只负责画。 */
 class PiView extends PiViewBase {
 	constructor(leaf, plugin) {
@@ -857,6 +844,9 @@ class PiView extends PiViewBase {
 		this.plugin = plugin;
 		this.limit = TAIL_LIMIT;
 		this.runEls = new Map(); // firstId → { sig, el }：已完成轮次的 DOM 复用
+		this.simpleEls = new Map(); // 简单区块缓存：key → { sig, el }
+		this.lastRenderSig = null; // 对话区指纹：没变就不动 DOM（选区保住）
+		this.forceRender = false;
 	}
 	getViewType() {
 		return VIEW_TYPE;
@@ -959,7 +949,10 @@ class PiView extends PiViewBase {
 
 	/** 插件帧处理之后：view 帧是结构性重置，缓存的轮次 DOM 作废；其余只需重排一次。 */
 	onPluginFrame(name) {
-		if (name === "view") this.runEls.clear();
+		if (name === "view") {
+			this.runEls.clear();
+			this.forceRender = true; // 结构性重置：视图整体换了一份
+		}
 		this.schedule();
 	}
 
@@ -1007,52 +1000,116 @@ class PiView extends PiViewBase {
 			if (text !== span.textContent) span.textContent = text;
 		}
 	}
+	/**
+	 * 整个对话区的指纹：没变就不动 DOM——选区、滚动位置都保住（流式期间每秒多帧、空闲时每 5–15s 轮询，以前每次都 empty() 重建，
+	 * 用户根本选不住文字）。
+	 */
+	renderSignature(view) {
+		const live = view?.docs?.["pi.live"] ?? {};
+		const entries = view?.entries ?? [];
+		const archive = archiveValid(this.p.archive, view) ? this.p.archive : null;
+		return [
+			this.p.conn?.exists ? 1 : 0,
+			view?.conversation?.id ?? "",
+			entries.length,
+			entries.at(-1)?.id ?? "",
+			liveSignature(live),
+			live.runFailure?.reason ?? "",
+			this.limit,
+			archive ? archiveSig(archive) : "none",
+			archiveBoundary(view) ?? "",
+			this.p.judges.size,
+		].join("|");
+	}
+	/** 简单区块（归档入口 / 归档区 / 「显示更早」/ 结束原因）按 key + 签名缓存；签名变了才重建。 */
+	cacheSimple(key, sig, build) {
+		const rec = this.simpleEls.get(key);
+		if (rec && rec.sig === sig && rec.el.isConnected) return rec.el;
+		const el = build();
+		el.dataset.key = key;
+		this.simpleEls.set(key, { sig, el });
+		return el;
+	}
+	/** 原地对齐：想要的节点序列 vs 当前子节点。同一节点同一位置就不动（选区保住）；不再要的移除；新节点或位置变了的插入到位。 */
+	reconcile(t, desired) {
+		const wanted = new Set(desired);
+		for (const c of [...t.children]) if (!wanted.has(c)) c.remove();
+		for (let i = 0; i < desired.length; i++) {
+			const node = desired[i];
+			const cur = t.children[i] ?? null;
+			if (cur === node) continue;
+			t.insertBefore(node, cur);
+		}
+	}
 	renderTranscript() {
 		const t = this.transcript;
 		if (!t) return;
 		const p = this.p;
 		const view = p.view;
+		const sig = this.renderSignature(view);
+		if (sig === this.lastRenderSig && !this.forceRender) return; // 没变：不动 DOM
+		this.lastRenderSig = sig;
+		this.forceRender = false;
 		const stick = t.scrollTop + t.clientHeight >= t.scrollHeight - 80; // 用户在底部才跟着滚
 		const top0 = t.scrollTop;
-		const h0 = t.scrollHeight; // 清空前记下：empty() 之后 scrollTop 归零，顶部补内容时要据此把阅读位置顶回去
-		t.empty();
+		const h0 = t.scrollHeight;
+		const desired = [];
 		if (!view) {
-			t.createDiv({ cls: "pdh-note", text: this.p.conn?.exists ? "等待会话视图…" : "尚未绑定本保管库的会话。" });
+			desired.push(this.cacheSimple("empty", p.conn?.exists ? "wait" : "unbound", () => document.createElement("div")));
+			desired[0].className = "pdh-note";
+			desired[0].textContent = p.conn?.exists ? "等待会话视图…" : "尚未绑定本保管库的会话。";
+			this.reconcile(t, desired);
 			return;
 		}
 		const archive = archiveValid(p.archive, view) ? p.archive : null; // 会话 / 边界变了 → null
 		if (archiveBoundary(view) !== null && !(archive && archive.entries.length)) {
 			// 入口固定置顶：分隔线本身可能在尾部窗口之外（压缩保留近段、之后又跑了多轮）
-			const row = t.createDiv({ cls: "pdh-epoch pdh-epoch-top" });
-			row.createSpan({ text: "— 上下文已压缩 · 之前的对话 " });
-			if (archive?.loading) row.createSpan({ cls: "pdh-note", text: "加载中… " });
-			else row.createEl("button", { cls: "pdh-btn pdh-older", text: "查看此前的对话", title: "加载分隔线之前的对话（只读回看，不在模型上下文里）" }).onclick = () => void p.loadOlder();
-			row.createSpan({ text: " —" });
+			const entrySig = archive ? `loading:${archive.loading}` : "none";
+			desired.push(this.cacheSimple("archive-entry", entrySig, () => {
+				const row = document.createElement("div");
+				row.className = "pdh-epoch pdh-epoch-top";
+				row.createSpan({ text: "— 上下文已压缩 · 之前的对话 " });
+				if (archive?.loading) row.createSpan({ cls: "pdh-note", text: "加载中… " });
+				else row.createEl("button", { cls: "pdh-btn pdh-older", text: "查看此前的对话", title: "加载分隔线之前的对话（只读回看，不在模型上下文里）" }).onclick = () => void p.loadOlder();
+				row.createSpan({ text: " —" });
+				return row;
+			}));
 		}
 		if (archive && (archive.entries.length || !archive.hasMore)) {
-			const box = t.createDiv({ cls: "pdh-archive" });
-			if (archive.entries.length) {
-				box.createDiv({ cls: "pdh-archive-head", text: `📚 此前的对话 · 已加载 ${archive.entries.length} 条（在模型上下文之外，仅供回看）` });
-				// 条目独立渲染，工具调用与结果在本批内配对
-				const aIndex = new Map();
-				const aCalls = new Map();
-				for (const e of archive.entries) this.indexEntry(e, aIndex, aCalls);
-				const actx = { resultIndex: aIndex, callIndex: aCalls, liveToolByCall: new Map(), ctx: { clock: p.clock, outputSeen: p.outputSeen, now: Date.now() } };
-				const list = box.createDiv({ cls: "pdh-archive-list" });
-				for (const e of archive.entries) list.appendChild(this.renderEntry(e, actx));
-			}
-			const foot = box.createDiv({ cls: "pdh-archive-foot" });
-			if (archive.loading) foot.textContent = "加载中…";
-			else if (archive.hasMore) foot.createEl("button", { cls: "pdh-btn pdh-older", text: "加载更早" }).onclick = () => void p.loadOlder();
-			else foot.textContent = archive.entries.length ? "── 已是最早的对话 ──" : "── 没有更早的对话 ──";
+			desired.push(this.cacheSimple("archive-box", archiveSig(archive), () => {
+				const box = document.createElement("div");
+				box.addClass("pdh-archive");
+				if (archive.entries.length) {
+					box.createDiv({ cls: "pdh-archive-head", text: `📚 此前的对话 · 已加载 ${archive.entries.length} 条（在模型上下文之外，仅供回看）` });
+					// 条目独立渲染，工具调用与结果在本批内配对
+					const aIndex = new Map();
+					const aCalls = new Map();
+					for (const e of archive.entries) this.indexEntry(e, aIndex, aCalls);
+					const actx = { resultIndex: aIndex, callIndex: aCalls, liveToolByCall: new Map(), ctx: { clock: p.clock, outputSeen: p.outputSeen, now: Date.now() } };
+					const list = box.createDiv({ cls: "pdh-archive-list" });
+					for (const e of archive.entries) list.appendChild(this.renderEntry(e, actx));
+				}
+				const foot = box.createDiv({ cls: "pdh-archive-foot" });
+				if (archive.loading) foot.textContent = "加载中…";
+				else if (archive.hasMore) foot.createEl("button", { cls: "pdh-btn pdh-older", text: "加载更早" }).onclick = () => void p.loadOlder();
+				else foot.textContent = archive.entries.length ? "── 已是最早的对话 ──" : "── 没有更早的对话 ──";
+				return box;
+			}));
 		}
 		const all = view.entries ?? [];
 		const win = tailWindow(all, this.limit);
 		if (win.hidden > 0) {
-			t.createEl("button", { cls: "pdh-btn pdh-older", text: `显示更早（还有 ${win.hidden} 条）` }).onclick = () => {
-				this.limit += TAIL_LIMIT;
-				this.renderTranscript();
-			};
+			desired.push(this.cacheSimple("older-btn", String(win.hidden), () => {
+				const b = document.createElement("button");
+				b.className = "pdh-btn pdh-older";
+				b.textContent = `显示更早（还有 ${win.hidden} 条）`;
+				b.onclick = () => {
+					this.limit += TAIL_LIMIT;
+					this.forceRender = true;
+					this.renderTranscript();
+				};
+				return b;
+			}));
 		}
 		const live = view.docs?.["pi.live"] ?? {};
 		const busy = Boolean(live.run);
@@ -1061,24 +1118,33 @@ class PiView extends PiViewBase {
 		for (const e of win.items) this.indexEntry(e, resultIndex, callIndex);
 		const liveToolByCall = new Map((live.tools ?? []).map((x) => [x.callId, x]));
 		const ctx = { clock: this.p.clock, outputSeen: this.p.outputSeen, now: Date.now() };
-		const sig = liveSignature(live);
+		const lsig = liveSignature(live);
 		const groups = groupRuns(win.items);
-		if (!groups.length) t.createDiv({ cls: "pdh-note", text: "（暂无对话 · 在下方输入第一条指令）" });
+		if (!groups.length) desired.push(this.cacheSimple("no-entries", "1", () => document.createElement("div")));
+		if (!groups.length) {
+			desired.at(-1).className = "pdh-note";
+			desired.at(-1).textContent = "（暂无对话 · 在下方输入第一条指令）";
+		}
 		for (const g of groups) {
 			const pending = g.entries.some((e) => hasToolCall(e) && (e.model ?? []).some((m) => asBlocks(m.content).some((b) => b.type === "toolCall" && !resultIndex.has(b.id))));
 			const judge = this.p.judges.get(String(g.firstId));
-			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? sig : ""}:${judge?.flags?.length ?? 0}`;
+			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? lsig : ""}:${judge?.flags?.length ?? 0}`;
 			const cached = this.runEls.get(g.firstId);
-			if (cached && cached.sig === gsig) {
-				t.appendChild(cached.el);
+			if (cached && cached.sig === gsig && cached.el.isConnected) {
+				desired.push(cached.el); // 原节点原位置（reconcile 保证）：选区保住
 				continue;
 			}
-			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig, judge });
+			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig: lsig, judge });
 			this.runEls.set(g.firstId, { sig: gsig, el });
-			t.appendChild(el);
+			desired.push(el);
 		}
-		if (busy) t.appendChild(this.renderLive(live, { callIndex, liveToolByCall, ctx }));
-		else if (live.runFailure) t.createDiv({ cls: "pdh-note pdh-run-end", text: `上一轮以「${live.runFailure.reason}」结束` });
+		if (busy) desired.push(this.renderLive(live, { callIndex, liveToolByCall, ctx })); // 实时区每次重画（它本来就在变）
+		else if (live.runFailure) {
+			desired.push(this.cacheSimple("run-end", live.runFailure.reason, () => document.createElement("div")));
+			desired.at(-1).className = "pdh-note pdh-run-end";
+			desired.at(-1).textContent = `上一轮以「${live.runFailure.reason}」结束`;
+		}
+		this.reconcile(t, desired);
 		if (stick) t.scrollTop = t.scrollHeight;
 		else if (top0 > 0) t.scrollTop = top0 + (t.scrollHeight - h0); // 顶部补了归档内容：正在阅读的位置不跳走
 	}
@@ -1129,13 +1195,7 @@ class PiView extends PiViewBase {
 				}
 			}
 			if (!bubble.childElementCount) bubble.createSpan({ cls: "muted", text: "（无内容）" });
-			if (isFinalAnswer(e)) {
-				// 最终回答：复制 / 插入到当前笔记（issue #179）
-				const text = textBlocks(e.model?.[0]?.content);
-				const actions = el.createDiv({ cls: "pdh-actions" });
-				actions.createEl("button", { cls: "pdh-btn", text: "复制" }).onclick = () => void copyText(text);
-				actions.createEl("button", { cls: "pdh-btn", text: "插入到当前笔记" }).onclick = () => this.p.insertAtCursor(text);
-			}
+			// 回答气泡不再放「复制 / 插入」按钮（2026-12-05 评审去掉）：面板文字可直接选中拷贝；插入用命令「把最后一条回答插入当前笔记」
 			return el;
 		}
 		if (kind === "pi.tool-result") {
@@ -1721,9 +1781,10 @@ class PiDurableHostPlugin extends PiPluginBase {
 	/** 视图里的 pi.live.run 变化 → 状态栏 / conn.busy，并做通知的转移检测。 */
 	syncBusy() {
 		const busy = Boolean(this.view?.docs?.["pi.live"]?.run);
-		if (this.conn?.ok && this.conn.exists) {
+		if (this.conn?.ok && this.conn.exists && this.conn.busy !== busy) {
 			this.conn = { ...this.conn, busy };
 			this.setStatus({ connected: true, busy, waiting: this.conn.waiting });
+			this.repaint(); // 面板徽标 / 输入区（中止、转向是否可点）随 live 帧立即更新，不等下一次轮询
 		}
 		this.detectTransitions();
 	}
@@ -1911,7 +1972,11 @@ class PiDurableHostPlugin extends PiPluginBase {
 			new (obsidian.Notice)(`读不到「文件恢复」的快照库（需要开启核心插件「文件恢复」；若 Obsidian 升级改了存储格式，这里要跟着改）`, 8000);
 			return false;
 		}
-		const snap = pickSnapshot(records, beforeTs ?? null, path);
+		let current = null;
+		try {
+			current = await this.app.vault.read(this.app.vault.getAbstractFileByPath(path));
+		} catch {}
+		const snap = pickSnapshot(records, beforeTs ?? null, path, { excludeContent: current });
 		if (!snap) {
 			new (obsidian.Notice)(`「文件恢复」里没有 ${path} 在编辑前的快照`, 6000);
 			return false;

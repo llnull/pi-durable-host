@@ -462,6 +462,9 @@ test("编辑笔记的 diff 与回滚（issue #203）：diff 拆行与 HTML（转
 	assert.equal(I.pickSnapshot(snaps, 99, "n.md"), null, "编辑前没有快照");
 	assert.equal(I.pickSnapshot(snaps, null, "n.md")?.data, "v3", "时间未知：最新一份");
 	assert.equal(I.pickSnapshot([{ path: "n.md", ts: "x", data: "bad" }], null), null, "坏记录忽略");
+	assert.equal(I.pickSnapshot([{ path: "n.md", ts: 10, data: "orig" }, { path: "n.md", ts: 20, data: "modified" }], 30, "n.md", { excludeContent: "modified" })?.data, "orig", "跳过与当前内容相同的快照（同名文件重建后旧快照可能就是改后的样子）");
+	assert.equal(I.pickSnapshot([{ path: "n.md", ts: 10, data: "modified" }], 30, "n.md", { excludeContent: "modified" }), null, "全都一样就没得回滚");
+	assert.equal(I.pickSnapshot([{ path: "n.md", ts: 10, data: "a" }], 30, "n.md", { excludeContent: null })?.data, "a", "不传当前内容就不排除");
 });
 
 test("一键启动 daemon（issue #204）：启动计划（托管环境拒绝 / 未填仓库 / 命令为空 / 登录 shell）、输出摘要", () => {

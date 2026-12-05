@@ -116,8 +116,8 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
   elapsed / time since last output / output tail), streaming answers, pending-approval list (approve & continue / reject).
   Input: Enter sends (queued while busy), Shift+Enter newline, Cmd/Ctrl+Enter steer, "Abort"
 - **Context commands**: "Pi: ask about current note…" (sends only the relative path + question; the agent reads it itself),
-  "Pi: process selection…", "Pi: insert last answer into current note"; "Copy / insert into current note" on answer bubbles;
-  "📎 insert current note path" in the input area
+  "Pi: process selection…", "Pi: insert last answer into current note"; "📎 insert current note path" in the input area. Text in the
+  panel can be selected and copied directly (Obsidian disables selection app-wide; the panel opts back in)
 - **Notifications**: run finished (answer preview + an "Open panel" button), waiting for approval (approve / reject right in the
   notice), abnormal end (user-initiated aborts stay silent)
 - **Approvals are per session**: a pending item belongs to the session of the task that produced it; other sessions' (e.g. the
