@@ -4,8 +4,9 @@
 `GET /api/state|entries?session=`、`POST /api/config|abort|compact|reset { session }`，issue #185）与 `GET /api/commands` 都是 2026-12 之后才有的；
 daemon 是旧版本时插件会退回轮询，绑定时的 cwd 还会落到「当前会话」上（真实事故，见 `docs/OBSIDIAN-PLUGIN-VERIFY.md`）。
 
-## 未发布
+## 0.2.1（2026-12-05）
 
+- 回滚到编辑前：快照边界改用发起 edit 的 assistant 条目时间（「文件恢复」可能在写入后、结果落账前拍了改后版本）（#217，PR #219）
 - 面板文字可选中拷贝：Obsidian 全局 user-select:none，面板自己开 text；对话区按指纹跳过无变化的渲染、原地 reconcilation（选区不丢）（#220）
 - 去掉回答气泡的「复制 / 插入到当前笔记」按钮（插入仍有命令）（#220）
 - run 结束当帧面板徽标 / 输入区立即更新；回滚挑快照跳过与当前内容相同的（#220）
