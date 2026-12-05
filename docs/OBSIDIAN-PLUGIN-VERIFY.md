@@ -46,7 +46,7 @@
 | 「处理选区」真实往返 | ✓ | 「处理选区：有选区时命令可用、无选区时不可用，命令打开对话框」「请求 = 选区文本 + 要求（带出处路径），得到回答」 |
 | SSE 连不上时的轮询退路 | ✓ | 经阻断代理（REST 原样转发、`/api/events` → 404）重配插件：「SSE 被拒绝 → 退回轮询」「轮询模式：往返完成，视图经轮询更新，面板渲染回答」「恢复地址后回到 SSE」 |
 
-## `dev.mjs check` 全量输出（2026-12-04，75 项）
+## `dev.mjs check` 全量输出（2026-12-05，76 项，连跑两遍一致）
 
 命令：`node tools/obsidian-plugin/dev.mjs check --base http://127.0.0.1:7699`（对着开发 daemon；会调模型：六轮 run + 一次审批 + 一次中止；会打开设置页切换模型再切回；会压缩一次会话以造出分隔线来验证归档；脚本自己在 7698 起一个 SSE 阻断代理来触发轮询退路，结束后关掉）。
 
@@ -56,7 +56,7 @@
 ✔ 两条命令已注册，没有「在 Web UI 中打开」（插件与 Web UI 并行隔离） — open,bind-session «0.0s»
 ✔ 连接 daemon（协议匹配） — {"ok":true,"session":"obsidian-asim-rt","exists":true,"busy":false,"waiting":false,"waitingCount":0} «0.0s»
 ✔ 面板可打开 — leaves=1 «0.4s»
-✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt 发送 转向 中止 📎 插入当前笔记路径 «0.0s»
+✔ 面板显示 daemon 地址与本保管库会话，无 Web UI 入口 — Pi Durable Host 空闲 daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt · 模型 glm-5.4 · high 📚 此前的对话 · 已加载 50 条（在模型上下文之外，仅供回看） ⚙ maxTurns：1 → null 以下是笔记 `READ «0.0s»
 ✔ 保管库会话已存在 — obsidian-asim-rt «0.0s»
 ✔ 绑定 / 刷新状态不改变 daemon 的当前会话 — research → research «0.0s»
 ✔ 会话 cwd = 保管库路径 — /Users/llnull/Workspace/vibe-ws/asim-rt «0.0s»
@@ -64,21 +64,70 @@
 ✔ 重复绑定幂等（不再创建 / 改 cwd） — «0.0s»
 ✔ 状态栏文案 — Pi：空闲 «0.0s»
 ✔ 连上按会话的流（SSE） — {"mode":"sse","state":"open","conv":61557} «0.0s»
-✔ 工具卡片：运行中 → 完成，完成后带耗时 — ✅ 完成 · 8s «56.0s»
+✔ 工具卡片：运行中 → 完成，完成后带耗时 — ✅ 完成 · 8s «40.8s»
 ✔ 工具卡片：运行中走秒 + 无输出 — 已运行 7s · 7s无输出 «0.0s»
 ✔ 工具卡片：命令摊开 + 输出尾巴 — «0.0s»
 ✔ 流式文本区出现过 — «0.0s»
 ✔ 助手最终回答已渲染（markdown） — «0.0s»
+✔ 面板文字可选中（user-select: text），选区在刷新 / live 帧后保持 — {"userSelect":"text","pickedLen":23,"afterPoll":23,"afterLive":23,"kept":"21/21"} «0.9s»
 ✔ 输入区回到空闲（中止 / 转向禁用） — «0.0s»
 ✔ daemon 当前会话仍未变 — «0.0s»
 ✔ 命令：就当前笔记提问 / 处理选区 / 插入最后回答 已注册 — «0.0s»
-✔ 就当前笔记提问：agent 读了笔记并给出基于内容的回答 — {"note":"README.md","title":"asim-rt","answer":"asim-rt"} «6.3s»
+✔ 就当前笔记提问：agent 读了笔记并给出基于内容的回答 — {"note":"README.md","title":"asim-rt","answer":"asim-rt"} «7.0s»
 ✔ 就当前笔记提问：只发路径 + 问题，笔记正文不在请求里 — «0.0s»
 ✔ 工具卡片里有 read（agent 自己读笔记） — «0.0s»
-✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796437202406","why":"递归删除（rm -r）","blockedAt":"2026-12-05T02:20:05.026Z","judge":{"why":"递归删除（rm -r）","severity":"block"}," «2.8s»
+✔ 危险命令被拦下 → 待批（state=waiting） — {"command":"rm -rf /tmp/pdh-approve-1796446341334","why":"递归删除（rm -r）","blockedAt":"2026-12-05T04:52:25.785Z","judge":{"why":"递归删除（rm -r）","severity":"block"}," «4.6s»
 ✔ 面板待批清单列出它（本会话） — «0.0s»
 ✔ 状态栏 / 徽标 = 等待审批 — Pi：等待审批 / 等待审批 «0.0s»
-✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796437140118 ```","kind":"panel","at":1796437161382},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796437201727},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17964372024 «0.0s»
+✔ 通知：等待审批（带批准 / 拒绝） — [{"text":"✅ 回答完成：输出： ``` pdh-panel-1796446292598 ```","kind":"panel","at":1796446334000},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796446340621},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17964463413 «0.0s»
+✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝 «0.0s»
+✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796446198305","rm -rf /tmp/pdh-approve-1796446341334"] «1.5s»
+✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 165ms «0.8s»
+✔ 待批清单已清空 — «0.0s»
+✔ 批准后对应的常驻通知收起（hide() 已调用、插件不再跟踪） — tracked=0 hide+2 «0.8s»
+✔ 通知：回答完成（点击打开面板） — [{"text":"probe","kind":"panel","at":1796446345924},{"text":"✅ 回答完成：done","kind":"panel","at":1796446348108}] «0.0s»
+✔ 异常结束：轮数上限终止 run（turn_limit）→ 通知打扰 — {"failReason":"turn_limit","last":{"text":"⚠ 本轮以「turn_limit」结束","kind":"panel","at":1796446353953}} «5.1s»
+✔ 用户主动中止（aborted）：不弹任何通知，也不算「回答完成」 — {"abortReason":"aborted","added":[]} «2.2s»
+✔ 处理选区：有选区时命令可用、无选区时不可用，命令打开对话框 — {"selAvailable":true,"selUnavailable":true,"modal":true,"sel":"# asim-rt"} «1.1s»
+✔ 处理选区：请求 = 选区文本 + 要求（带出处路径），得到回答 — {"ask":"[{\"role\":\"user\",\"content\":\"以下是笔记 `README.md` 里选中的一段：\\n\\n```markdown\\n# asim-rt\\n","answer":"英语"} «9.3s»
+✔ 把最后一条回答插入当前笔记（光标处） — {"buffer":"英语\n# tmp\n","content":"英语\n# tmp\n"} «1.4s»
+✔ 输入区「插入当前笔记路径」按钮 — «0.0s»
+✔ SSE 被拒绝 → 退回轮询 — {"mode":"poll","state":"poll-ok","detail":"SSE 被拒绝（非 200、content-type 不对或来源未放行）"} «1.5s»
+✔ 轮询模式：往返完成，视图经轮询更新，面板渲染回答 — poll-ok tries= «24.5s»
+✔ 轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达 — {"status":"Pi：空闲","notices":[{"text":"✅ 回答完成：poll-ok-1-1796446369650","kind":"panel","at":1796446393488}]} «0.0s»
+✔ 恢复地址后回到 SSE — {"mode":"sse","state":"open"} «0.3s»
+✔ 设置页有「模型」「思考档位」下拉，当前模型已选中 — {"names":["daemon 地址","访问令牌","会话","模型","思考档位","run 结束后通知","daemon 仓库路径","启动命令","连接"],"modelValue":"zai-coding-cn/glm-5.4","options":5} «0.9s»
+✔ 思考档位下拉列出当前档位 — high «0.0s»
+✔ 切换模型只改本保管库会话：模型变化、档位按新模型调整 — {"switched":{"model":{"provider":"zai-coding-cn","modelId":"glm-4.6v"},"thinkingLevel":"high","instructions":"You are the Pi Durable host agent on this machine. Be concise. Work only inside the current working directory.","cwd":"/Users/llnull/Workspace/vibe-ws/asim-rt"},"thinkingLevel":"high"} «0.1s»
+✔ daemon 当前会话（research）的模型不受影响 — {"provider":"zai-coding-cn","modelId":"glm-5.4"} «0.0s»
+✔ 切回原模型与档位 — {"model":{"provider":"zai-coding-cn","modelId":"glm-5.4"},"thinkingLevel":"high","instructions":"You are the Pi Durable host agent on this machine. Be concise. Work only inside the current working directory.","cwd":"/Users/llnull/Workspace/vibe-ws/asim-rt"} «0.0s»
+✔ 面板头部显示当前模型与档位 — daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-asim-rt · 模型 glm-5.4 · high «0.0s»
+✔ 回答里的 [[内部链接]] 与外链按 Obsidian 规则渲染成链接 — {"sawLink":true,"int":"pdh-link-test","ext":"https://example.com/link-ok-1796446395461"} «4.2s»
+✔ 点击内部链接打开对应笔记 — pdh-link-test.md «0.7s»
+✔ Cmd/Ctrl+点击在新标签页打开 — leaves=2 «0.7s»
+✔ 点击外链交给系统浏览器（window.open） — https://example.com/link-ok-1796446395461 «0.0s»
+✔ 输入 / 弹出命令面板：host 命令 + pi prompt — ["/approve","/cwd","/help","/instructions","/model","/pdh-smoke-cmd"] «0.4s»
+✔ 前缀过滤到自定义命令 — ["/pdh-smoke-cmd"] «0.4s»
+✔ Enter 插入命令名 — "/pdh-smoke-cmd " «0.0s»
+✔ 带参数后不再弹面板（已有空格） — «0.4s»
+✔ 自定义命令按模板展开后发送，模型按展开内容回答 — [{"role":"user","content":"请只回复这一行：收到 hello world","timestamp":1796446402359}] «2.6s»
+✔ 未知命令不发送，给出提示 — users +0 «1.2s»
+✔ host 命令 /cwd 缺参 → 用法提示，不发请求 — «0.9s»
+✔ /help：输入区回到 / 并弹出面板 — {"value":"/","items":6} «1.2s»
+✔ 能读到「文件恢复」的快照（只读它的 IndexedDB；本轮新建后的那份） — {"n":1,"fresh":1} «1.0s»
+✔ agent 用 edit 改了笔记；卡片渲染 diff（+/-）与「回滚到编辑前」 — {"rbDone":true,"diff":true} «6.5s»
+✔ 回滚前弹确认框（写明快照时间与文件） — 回滚到编辑前用「文件恢复」在 2026/12/5 12:53:28 的快照覆盖 pdh-rollback-test-1796446408316.md？当前内容会先进「文件恢复」，还 «0.6s»
+✔ 确认后内容恢复为编辑前（快照） — {"after":"# 回滚测试\n\n第一行。\n第二行：原始内容。\n"} «0.3s»
+✔ 分隔线落账（重置）→ 入口「查看此前的对话」或已加载的归档区 — {"boundary":63026,"first":"pi.assistant","loaded":50} «0.0s»
+✔ 归档分页加载到最早：条目 id 全部小于边界 — {"pages":15,"count":775,"hasMore":false} «1.7s»
+✔ 面板归档区：头部标明只读、条目已渲染、脚注「已是最早」 — 📚 此前的对话 · 已加载 775 条（在模型上下文之外，仅供回看）⚙ 工作目录：/Users/llnull/Workspace/vibe-ws/pi-dur «0.2s»
+✔ 顶部补归档内容时保持阅读位置（用户不在底部） — {"top0":1995,"top1":5841,"grew":3846} «0.0s»
+✔ daemon 停掉后：面板显示「启动 daemon」按钮与要执行的命令 — {"conn":{"ok":false,"reason":"unreachable","detail":"net::ERR_CONNECTION_REFUSED"},"stop":{"code":0,"out":"stopped"}} «2.0s»
+✔ 一键启动：daemon 拉起并连上 — {"ok":true,"pid":81088,"logFile":"/tmp/pdh-dev-data/plugin-start.log"} «1.0s»
+✔ 连上后面板不再显示启动按钮，流也回来了 — {"stream":"sse/open"} «0.3s»
+✔ 未填仓库路径 / 托管环境 → 拒绝启动（纯函数） — «0.0s»
+✔ Obsidian 内检查全部通过
+``` pdh-panel-1796437140118 ```","kind":"panel","at":1796437161382},{"text":"✅ 回答完成：asim-rt","kind":"panel","at":1796437201727},{"text":"⏸ 等待审批：rm -rf /tmp/pdh-approve-17964372024 «0.0s»
 ✔ 等待审批的通知里有「批准并继续 / 拒绝」按钮 — 批准并继续/拒绝 «0.0s»
 ✔ 批准进入已批准清单 — ["rm -rf /tmp/pdh-approve-1796437057842","rm -rf /tmp/pdh-approve-1796437202406"] «1.5s»
 ✔ 命令自动继续并完成（工具卡片 ✅） — ✅ 完成 · 167ms «1.4s»
@@ -441,6 +490,8 @@
 - 归档入口原先挂在分隔线上，但分隔线在视图中部、常落在尾部窗口之外（压缩保留近段，之后又跑了几轮），入口时有时无 → 改为固定置顶一行
 - 检查脚本多处只靠 rAF 重绘后的 DOM 断言，Obsidian 窗口被遮挡时 Chromium 暂停 rAF、断言时面板还没重绘 → 取到面板视图就同步渲染一次，
   断言前再渲染一次；通知 hide() 有淡出，断言前等一拍
+- **用户报告面板文字无法选中拷贝**：根因是 Obsidian 全局 user-select:none 而面板没开 text；叠加每帧 empty() 重建把选区弄没。
+  两处都修，检查里加了「可选中、刷新 / live 帧后选区保持」断言
 - 启动日志原先固定落 `<仓库>/data/`，开发 daemon 的数据目录另指时落错地方 → 随数据目录走（命令里的 `PI_DURABLE_DATA_DIR=` 优先）；开发 daemon 里被
   工具 bug 冲掉的会话映射已恢复为检查用的对话，检查累积的批准项已清空
 - 一键启动最初用管道接 daemon 的输出、连上后销毁管道：daemon 之后写 stderr 时 EPIPE 崩溃（拉起后一会儿就没了）→ 输出重定向到文件、不持管道；
