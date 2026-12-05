@@ -404,7 +404,11 @@ function diffHtml(rows, max = 400) {
 	const more = (rows ?? []).length > max ? `<div class="dl meta">… 还有 ${(rows.length || 0) - max} 行</div>` : "";
 	return `<div class="tc-diff">${body}${more}</div>`;
 }
-/** write / edit 的结果条目 → 可回滚目标：{ path, beforeTs }；不是这两类、出错、或没有 path → null。beforeTs 取结果条目的时间戳。 */
+/**
+ * write / edit 的结果条目 → 可回滚目标：{ path, beforeTs }；不是这两类、出错、或没有 path → null。
+ * beforeTs 优先取发起调用的那条 assistant 条目的时间戳（call._entryTs）：文件写入发生在它之后，而「文件恢复」可能在写入后、结果落账前
+ * 就给改后的内容拍了快照——用结果条目的时间当边界会挑到改后版本。没有 _entryTs 时才退回结果条目的时间戳。
+ */
 function editTarget(call, resultEntry) {
 	if (!call || !resultEntry) return null;
 	const result = resultEntry.model?.[0];
@@ -412,7 +416,8 @@ function editTarget(call, resultEntry) {
 	if (call.name !== "write" && call.name !== "edit") return null;
 	const path = typeof call.arguments?.path === "string" && call.arguments.path.trim() ? call.arguments.path : null;
 	if (!path) return null;
-	const ts = Number(result.timestamp ?? resultEntry.model?.[0]?.timestamp);
+	const callTs = Number(call._entryTs);
+	const ts = Number.isFinite(callTs) && callTs > 0 ? callTs : Number(result.timestamp ?? resultEntry.model?.[0]?.timestamp);
 	return { path, beforeTs: Number.isFinite(ts) && ts > 0 ? ts : null, diff: typeof result.details?.diff === "string" ? result.details.diff : null, diffRows: typeof result.details?.diff === "string" ? diffRows(result.details.diff) : [] };
 }
 /** 快照里挑「编辑前最近的一份」：限定 path，ts ≤ beforeTs 的最大者；beforeTs 未知时挑最新一份。 */
@@ -1118,7 +1123,8 @@ class PiView extends PiViewBase {
 					if (b.type === "text" && b.text?.trim()) this.renderMarkdown(b.text, bubble.createDiv({ cls: "e-body md" }));
 					else if (b.type === "thinking" && b.thinking?.trim()) this.renderThinking(b.thinking, bubble);
 					else if (b.type === "toolCall") {
-						bubble.createDiv().innerHTML = toolCardHtml(toolCardModel(b, ctx.resultIndex.get(b.id), ctx.liveToolByCall.get(b.id), ctx.ctx));
+						// 带上发起调用的 assistant 条目时间：回滚挑「编辑前」快照的边界（见 editTarget）
+						bubble.createDiv().innerHTML = toolCardHtml(toolCardModel({ ...b, _entryTs: m?.timestamp }, ctx.resultIndex.get(b.id), ctx.liveToolByCall.get(b.id), ctx.ctx));
 					}
 				}
 			}

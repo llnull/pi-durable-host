@@ -447,6 +447,8 @@ test("编辑笔记的 diff 与回滚（issue #203）：diff 拆行与 HTML（转
 	const result = { id: 9, kind: "pi.tool-result", model: [{ toolCallId: "c", toolName: "edit", isError: false, timestamp: 1796390000000, details: { diff: "-a\n+b" }, content: [] }] };
 	assert.deepEqual(I.editTarget({ name: "edit", arguments: { path: "notes/a.md" } }, result), { path: "notes/a.md", beforeTs: 1796390000000, diff: "-a\n+b", diffRows: [{ kind: "del", text: "a" }, { kind: "add", text: "b" }] });
 	assert.equal(I.editTarget({ name: "write", arguments: { path: "n.md" } }, result).diff, "-a\n+b");
+	assert.equal(I.editTarget({ name: "edit", _entryTs: 1796389990000, arguments: { path: "n.md" } }, result).beforeTs, 1796389990000, "优先用发起调用的 assistant 条目时间：文件恢复可能在结果落账前就拍了改后版本");
+	assert.equal(I.editTarget({ name: "edit", _entryTs: "bad", arguments: { path: "n.md" } }, result).beforeTs, 1796390000000, "_entryTs 不合法退回结果时间");
 	assert.equal(I.editTarget({ name: "write", arguments: { path: "n.md" } }, { model: [{ isError: true }] }), null, "出错的结果不可回滚");
 	assert.equal(I.editTarget({ name: "bash", arguments: { path: "n.md" } }, result), null);
 	assert.equal(I.editTarget({ name: "edit", arguments: { path: "" } }, result), null, "没有 path");
