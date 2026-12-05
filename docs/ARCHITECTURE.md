@@ -137,6 +137,11 @@ daemon 里「对一个会话的观察」抽象成**流**：watch + transcript �
 - **开发回路**：`install.mjs`（不需要 CDP）、`dev.mjs`（经 CDP 热加载 + 在真实 Obsidian 里跑断言：`check` 覆盖加载 / 状态栏 /
   命令 / 面板 / 绑定不改当前会话 / 工具往返 / 审批 / 上下文命令）；验证记录见 `docs/OBSIDIAN-PLUGIN-VERIFY.md`
 
+### 工具卡片 diff 与回答里的链接（issue #210）
+
+`edit` 结果自带 `details.diff`：`diffRows` / `diffHtml` 着色渲染（与插件逐字同义）。`inlineMd` 先把 `[[Name]]` / `[[Name#标题|别名]]`（无扩展名按 .md）和
+相对路径 `[文字](path.md)` 换成 `/files/…` 链接并用占位符保护，再走原有的 `linkifyFiles` / 外链规则，最后还原——避免二次包裹。
+
 ### UI 增量渲染（PR #31）
 
 `runEls` 按 run 首条 entry id 缓存 DOM，`sig`（轮次号/条目数/展开态等指纹）变化才重建该 run；

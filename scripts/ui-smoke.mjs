@@ -113,6 +113,13 @@ try {
 	check("无未捕获页面异常", pageErrors.length === 0, pageErrors.join(" | ").slice(0, 400));
 	check("无控制台 error", consoleErrors.length === 0, consoleErrors.join(" | ").slice(0, 400));
 
+	// 与 Obsidian 插件对齐的两处（edit 的 diff 渲染、回答里的链接）：当前会话里有 edit 卡片时才验 diff；链接用 mdToHtml 直接验
+	// edit 的 diff：当前可见尾部不一定有 edit 卡片，拿任一会话里最近一条带 details.diff 的 edit 结果直接喂 toolCardHtml
+	const diffOk = await evalJs(`(async () => { const names = (await (await fetch("/api/sessions")).json()).sessions.map((s) => s.name); for (const n of names) { const st = await (await fetch("/api/state?session=" + encodeURIComponent(n))).json(); const e = (st.view?.entries ?? []).reverse().find((x) => x.kind === "pi.tool-result" && x.model?.[0]?.toolName === "edit" && typeof x.model?.[0]?.details?.diff === "string"); if (!e) continue; const html = toolCardHtml({ name: "edit", arguments: { path: "x.md" } }, e, null); const el = document.createElement("div"); el.innerHTML = html; return { session: n, add: el.querySelectorAll(".tc-diff .dl.add").length, del: el.querySelectorAll(".tc-diff .dl.del").length, raw: el.querySelector(".tc-diff")?.textContent.slice(0, 60) }; } return "no edit result with diff in any session"; })()`).catch((e) => "err: " + e.message);
+	check("edit 结果的 diff 渲染（真实 edit 结果喂 toolCardHtml）", typeof diffOk === "object" && diffOk.add > 0 && diffOk.del > 0, JSON.stringify(diffOk));
+	const links = await evalJs(`(() => { const el = document.createElement("div"); el.innerHTML = mdToHtml("看 [[Note]] 、[[Note#标题|别名]] 和 [文档](docs/a.md#x) 以及 [外](https://e.com/x)，路径 docs/b.md"); return [...el.querySelectorAll("a")].map((a) => a.getAttribute("href") + "|" + a.textContent).join(";"); })()`).catch((e) => "err: " + e.message);
+	check("回答里的链接：[[内部链接]] / 相对路径 / 外链 / 裸路径", links === "/files/Note.md|Note;/files/Note.md|别名;/files/docs/a.md|文档;https://e.com/x|外;/files/docs/b.md|docs/b.md", String(links));
+
 	if (EVAL !== null) {
 		try { console.log("eval →", JSON.stringify(await evalJs(EVAL))); } catch (e) { check("--eval 执行", false, e.message); }
 	}
