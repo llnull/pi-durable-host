@@ -24,6 +24,7 @@ const args = process.argv.slice(2);
 const cmd = args[0];
 const opt = (name, def) => { const i = args.indexOf(name); return i === -1 ? def : args[i + 1]; };
 const CDP = Number(opt("--cdp", "9229"));
+// --window <保管库名> / --page <目标 id>：多窗口时指定要连的窗口（见 connect；reload 的 --vault 是保管库路径，别混）
 
 // 安装逻辑在 install.mjs（installInto）：这里复用，不重复实现
 
@@ -56,10 +57,28 @@ function startSseBlocker(target, port) {
 	});
 }
 
+/** 多窗口 / 多保管库：--window <保管库名> 或 --page <目标 id> 指定要连的窗口；都不给就取第一个。 */
 async function connect() {
-	const list = await (await fetch(`http://127.0.0.1:${CDP}/json/list`)).json();
-	const page = list.find((t) => t.type === "page" && /app:\/\/obsidian\.md\/index\.html/.test(t.url));
-	if (!page) throw new Error(`CDP ${CDP} 上找不到 Obsidian 主页面——Obsidian 是否以 --remote-debugging-port=${CDP} 启动？`);
+	const list = (await (await fetch(`http://127.0.0.1:${CDP}/json/list`)).json()).filter((t) => t.type === "page" && /app:\/\/obsidian\.md\/index\.html/.test(t.url));
+	if (!list.length) throw new Error(`CDP ${CDP} 上找不到 Obsidian 主页面——Obsidian 是否以 --remote-debugging-port=${CDP} 启动？`);
+	const wantPage = opt("--page", null);
+	const wantVault = opt("--window", null);
+	let page = wantPage ? list.find((t) => t.id === wantPage) : null;
+	if (!page && wantVault) {
+		// 逐个窗口问保管库名
+		for (const t of list) {
+			const probe = await connectTo(t).catch(() => null);
+			if (!probe) continue;
+			const name = await probe.evaluate("app.vault.getName()").catch(() => null);
+			probe.close();
+			if (name === wantVault) { page = t; break; }
+		}
+		if (!page) throw new Error(`CDP ${CDP} 上没有保管库「${wantVault}」的窗口（开着：${list.length} 个）`);
+	}
+	if (!page) page = list[0];
+	return connectTo(page);
+}
+async function connectTo(page) {
 	const ws = new WebSocket(page.webSocketDebuggerUrl);
 	await new Promise((r, j) => { ws.onopen = r; ws.onerror = () => j(new Error("CDP websocket 连接失败")); });
 	let id = 0;
@@ -71,6 +90,8 @@ async function connect() {
 		if (r.result?.exceptionDetails) throw new Error(r.result.exceptionDetails.exception?.description ?? r.result.exceptionDetails.text);
 		return r.result?.result?.value;
 	};
+	// 多窗口时 Modal / Notice 挂在焦点窗口的文档上：把目标窗口提到前台，检查里的 DOM 断言才落在同一个文档
+	await new Promise((r) => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method: "Page.bringToFront", params: {} })); setTimeout(r, 300); });
 	return { evaluate, send, close: () => ws.close() };
 }
 
@@ -134,6 +155,8 @@ if (cmd === "install") {
 		const P = app.plugins.plugins["pi-durable-host"];
 		if (P) {
 			const hadPanel = app.workspace.getLeavesOfType("pi-durable-host-panel").length > 0; // 用户开着的面板：跑完要原样留着
+			// 多窗口：Obsidian 把 Modal / Notice 挂到焦点窗口的文档；查找时连焦点窗口的文档一起找
+			const qAll = (sel) => { const docs = [document]; if (window.activeWindow && window.activeWindow.document !== document) docs.push(window.activeWindow.document); return docs.flatMap((d) => [...d.querySelectorAll(sel)]); };
 			check("状态栏条目", info.statusItem);
 			check("两条命令已注册，没有「在 Web UI 中打开」（插件与 Web UI 并行隔离）", info.commands.length === 2 && !info.hasWebUiCommand, info.commands.join(","));
 			// 指向开发 daemon（结束时还原）
@@ -191,6 +214,28 @@ if (cmd === "install") {
 			check("工具卡片：命令摊开 + 输出尾巴", /echo pdh-panel-/.test(card?.querySelector(".tc-cmd")?.textContent ?? "") && (card?.querySelector(".tc-out")?.textContent ?? "").includes(marker));
 			check("流式文本区出现过", sawStreaming);
 			check("助手最终回答已渲染（markdown）", [...V.contentEl.querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(marker)));
+			// 文字可选中 / 拷贝：Obsidian 全局 user-select:none，面板要自己开 text；选区在轮询刷新与 live 帧之后保持（原地 reconcilation）
+			{
+				const bubble = [...V.transcript.querySelectorAll(".msg.agent .e-body.md")].find((el) => el.textContent.trim().length > 12);
+				const sel = window.getSelection();
+				const range = document.createRange();
+				range.selectNodeContents(bubble);
+				sel.removeAllRanges();
+				sel.addRange(range);
+				const pickedLen = sel.toString().length;
+				const kidsBefore = [...V.transcript.children];
+				await P.refreshStatus();
+				await sleep(300);
+				const afterPoll = sel.toString().length;
+				P.onFrame("live", { live: { run: { taskId: 999 }, tools: [] } });
+				await sleep(300);
+				const afterLive = sel.toString().length;
+				P.onFrame("live", { live: {} });
+				await sleep(300);
+				const kept = kidsBefore.filter((n) => [...V.transcript.children].includes(n)).length;
+				sel.removeAllRanges();
+				check("面板文字可选中（user-select: text），选区在刷新 / live 帧后保持", getComputedStyle(bubble).userSelect === "text" && pickedLen > 0 && afterPoll === pickedLen && afterLive === pickedLen && kept === kidsBefore.length, JSON.stringify({ userSelect: getComputedStyle(bubble).userSelect, pickedLen, afterPoll, afterLive, kept: kept + "/" + kidsBefore.length }));
+			}
 			check("输入区回到空闲（中止 / 转向禁用）", V.abortBtn.disabled === true && V.steerBtn.disabled === true);
 			check("daemon 当前会话仍未变", (await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json()).current === before.current);
 			for (const leaf of app.workspace.getLeavesOfType("pi-durable-host-panel")) leaf.detach();
@@ -240,7 +285,11 @@ if (cmd === "install") {
 			check("状态栏 / 徽标 = 等待审批", /等待审批/.test(P.statusItem?.textContent ?? "") && /等待审批/.test(V.badge.textContent), P.statusItem?.textContent + " / " + V.badge.textContent);
 			check("通知：等待审批（带批准 / 拒绝）", P.notices.some((n) => n.kind === "approval" && n.text.includes(cmd)), JSON.stringify(P.notices.slice(-3)).slice(0, 200));
 			// 审批走真实用户路径：点通知里的「批准并继续」按钮（正式 API：DocumentFragment 交给 Notice 构造函数）
-			const noticeEl = [...document.querySelectorAll(".notice")].find((n) => (n.textContent ?? "").includes(cmd));
+			// 先记下 Notice.hide 的调用次数：hide() 靠定时器淡出移除，窗口被遮挡时定时器被节流、元素会留在 DOM 里，不能拿 DOM 消失当证据
+			const noticeProto = P.notify("probe", "panel").constructor.prototype;
+			if (!noticeProto.__origHide) { noticeProto.__origHide = noticeProto.hide; noticeProto.__hideCount = 0; noticeProto.hide = function (...a) { noticeProto.__hideCount++; return noticeProto.__origHide.apply(this, a); }; }
+			const hideCountBefore = noticeProto.__hideCount;
+			const noticeEl = [...qAll(".notice")].find((n) => (n.textContent ?? "").includes(cmd));
 			const noticeBtns = noticeEl ? [...noticeEl.querySelectorAll("button")].map((b) => b.textContent).join("/") : "";
 			check("等待审批的通知里有「批准并继续 / 拒绝」按钮", noticeBtns === "批准并继续/拒绝", noticeBtns || "no notice");
 			noticeEl?.querySelector("button")?.click();
@@ -256,9 +305,8 @@ if (cmd === "install") {
 			check("命令自动继续并完成（工具卡片 ✅）", acard && acard.classList.contains("ok"), acard?.querySelector(".tc-status")?.textContent ?? "no card");
 			const left = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).pending ?? []).filter((p) => String(p.command) === cmd).length;
 			check("待批清单已清空", left === 0 && (V.approvalsBox.style.display === "none" || !V.approvalsBox.textContent.includes(cmd)));
-			let noticeGone = false;
-			for (let i = 0; i < 30 && !noticeGone; i++) { await sleep(100); noticeGone = ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(cmd)); } // 通知 hide() 有淡出
-			check("批准后对应的常驻通知收起", !P.approvalNotices.has(cmd) && noticeGone, "tracked=" + P.approvalNotices.size);
+			await sleep(800);
+			check("批准后对应的常驻通知收起（hide() 已调用、插件不再跟踪）", !P.approvalNotices.has(cmd) && noticeProto.__hideCount > hideCountBefore, "tracked=" + P.approvalNotices.size + " hide+" + (noticeProto.__hideCount - hideCountBefore));
 			check("通知：回答完成（点击打开面板）", P.notices.some((n) => n.kind === "panel" && /回答完成/.test(n.text)), JSON.stringify(P.notices.slice(-2)).slice(0, 160));
 			// 异常结束通知：把会话的 maxTurns 压到 1，让需要两轮工具的 run 被上限终止（runFailure.reason = turn_limit）→ 通知打扰；之后恢复 maxTurns
 			const post = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
@@ -303,7 +351,7 @@ if (cmd === "install") {
 			sed.setSelection({ line: 0, ch: 0 }, { line: 2, ch: 0 });
 			app.commands.executeCommandById("pi-durable-host:ask-selection");
 			await sleep(500);
-			const modal = document.querySelector(".modal-container .pdh-prompt");
+			const modal = qAll(".modal-container .pdh-prompt")[0] ?? null;
 			check("处理选区：有选区时命令可用、无选区时不可用，命令打开对话框", selAvailable && selUnavailable && Boolean(modal), JSON.stringify({ selAvailable, selUnavailable, modal: Boolean(modal), sel: selText.slice(0, 40) }));
 			let sawRun = false;
 			if (modal) {
@@ -351,11 +399,12 @@ if (cmd === "install") {
 			let pollTries = "";
 			for (let attempt = 1; attempt <= 3 && !pollDone; attempt++) {
 				pollMark = "poll-ok-" + attempt + "-" + Date.now();
+				const failureBefore = JSON.stringify(P.view?.docs?.["pi.live"]?.runFailure ?? null); // 上一轮（如中止测试）留下的 runFailure 会留到下一轮开始
 				await P.ask("不要调用任何工具，只回复一行：" + pollMark);
 				for (let i = 0; i < 200 && !overtime(); i++) {
 					await sleep(500);
-					const failure = P.view?.docs?.["pi.live"]?.runFailure?.reason ?? null;
-					if (!P.view?.docs?.["pi.live"]?.run && failure) { pollTries += attempt + ":" + failure + " "; break; } // 模型侧瞬时错误：重试
+					const failureNow = JSON.stringify(P.view?.docs?.["pi.live"]?.runFailure ?? null);
+					if (!P.view?.docs?.["pi.live"]?.run && failureNow !== failureBefore && failureNow !== "null") { pollTries += attempt + ":" + P.view?.docs?.["pi.live"]?.runFailure?.reason + " "; break; } // 本轮新出现的失败（模型侧瞬时错误）：重试
 					if (P.streamState === "poll-ok" && !P.view?.docs?.["pi.live"]?.run && (await P.getLastAnswer())?.includes(pollMark)) { pollDone = true; break; }
 				}
 			}
@@ -363,7 +412,7 @@ if (cmd === "install") {
 			V.renderTranscript();
 			check("轮询模式：往返完成，视图经轮询更新，面板渲染回答", pollDone && [...V.contentEl.querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(pollMark)), P.streamState + " tries=" + pollTries);
 			await P.refreshStatus();
-			check("轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达", /空闲/.test(P.statusItem?.textContent ?? "") && P.notices.some((n) => n.kind === "panel" && n.text.includes(pollMark)) && [...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(pollMark) && [...n.querySelectorAll("button")].some((b) => b.textContent === "打开面板")), JSON.stringify({ status: P.statusItem?.textContent, notices: P.notices.slice(-1) }));
+			check("轮询模式：状态栏回到空闲，「回答完成」通知（带「打开面板」按钮）到达", /空闲/.test(P.statusItem?.textContent ?? "") && P.notices.some((n) => n.kind === "panel" && n.text.includes(pollMark)) && [...qAll(".notice")].some((n) => (n.textContent ?? "").includes(pollMark) && [...n.querySelectorAll("button")].some((b) => b.textContent === "打开面板")), JSON.stringify({ status: P.statusItem?.textContent, notices: P.notices.slice(-1) }));
 			P.settings.baseUrl = ${JSON.stringify(base)}; P.reconfigure();
 			for (let i = 0; i < 40; i++) { await sleep(250); if (P.stream?.mode === "sse" && P.streamState === "open") break; }
 			check("恢复地址后回到 SSE", P.stream?.mode === "sse" && P.streamState === "open", JSON.stringify({ mode: P.stream?.mode, state: P.streamState }));
@@ -474,11 +523,11 @@ if (cmd === "install") {
 			await V.send("send");
 			await sleep(800);
 			const usersAfterUnknown = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").length;
-			check("未知命令不发送，给出提示", usersAfterUnknown === usersBefore + 1 && P.notices.length >= 0 && [...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes("未知命令 /nope")), "users +" + (usersAfterUnknown - usersBefore - 1));
+			check("未知命令不发送，给出提示", usersAfterUnknown === usersBefore + 1 && P.notices.length >= 0 && [...qAll(".notice")].some((n) => (n.textContent ?? "").includes("未知命令 /nope")), "users +" + (usersAfterUnknown - usersBefore - 1));
 			await type("/cwd");
 			await V.send("send");
 			await sleep(500);
-			check("host 命令 /cwd 缺参 → 用法提示，不发请求", [...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes("用法：/cwd")), "");
+			check("host 命令 /cwd 缺参 → 用法提示，不发请求", [...qAll(".notice")].some((n) => (n.textContent ?? "").includes("用法：/cwd")), "");
 			await type("x");
 			await V.send("send"); // 先清掉输入
 			await sleep(300);
@@ -493,16 +542,21 @@ if (cmd === "install") {
 			// diff 与回滚（issue #203）：临时笔记 → 等「文件恢复」拍快照 → agent 用 edit 改它 → 卡片渲染 diff + 「回滚到编辑前」→ 确认 → 内容恢复
 			const staleR = app.vault.getAbstractFileByPath("pdh-rollback-test.md");
 			if (staleR) await app.vault.delete(staleR);
-			const rbNote = await app.vault.create("pdh-rollback-test.md", "# 回滚测试\\n\\n第一行。\\n第二行：原始内容。\\n");
+			const rbName = "pdh-rollback-test-" + Date.now() + ".md"; // 每轮唯一：同名文件上一轮的旧快照会留在「文件恢复」里干扰挑选
+			const rbCreatedAt = Date.now();
+			const rbNote = await app.vault.create(rbName, "# 回滚测试\\n\\n第一行。\\n第二行：原始内容。\\n");
+			await sleep(300);
+			await app.vault.modify(rbNote, "# 回滚测试\\n\\n第一行。\\n第二行：原始内容。\\n"); // modify 事件是「文件恢复」的主触发器；只靠 create 不一定拍
 			let snaps = null;
-			for (let i = 0; i < 60 && !overtime(); i++) {
+			for (let i = 0; i < 120 && !overtime(); i++) {
 				await sleep(500);
-				snaps = await P.fileRecoverySnapshots("pdh-rollback-test.md");
-				if (snaps?.length) break;
+				snaps = await P.fileRecoverySnapshots(rbName);
+				if (snaps?.some((s) => s.ts >= rbCreatedAt && s.data.includes("原始内容"))) break; // 要本轮新建之后拍的那份：同名文件上一轮的旧快照会留着
 			}
-			check("能读到「文件恢复」的快照（只读它的 IndexedDB）", snaps && snaps.length > 0, JSON.stringify({ n: snaps?.length ?? null }));
+			const freshSnap = snaps?.some((s) => s.ts >= rbCreatedAt && s.data.includes("原始内容")) === true;
+			check("能读到「文件恢复」的快照（只读它的 IndexedDB；本轮新建后的那份）", freshSnap, JSON.stringify({ n: snaps?.length ?? null, fresh: snaps?.filter((s) => s.ts >= rbCreatedAt).length ?? 0 }));
 			const beforeText = await app.vault.read(rbNote);
-			await P.ask("用 edit 工具把笔记 pdh-rollback-test.md 里的「第二行：原始内容。」改成「第二行：被 agent 改过。」，只做这一处修改，然后回复 done。");
+			await P.ask("用 edit 工具把笔记 " + rbName + " 里的「第二行：原始内容。」改成「第二行：被 agent 改过。」，只做这一处修改，然后回复 done。");
 			let rbDone = false;
 			for (let i = 0; i < 300 && !overtime(); i++) {
 				await sleep(200);
@@ -510,13 +564,13 @@ if (cmd === "install") {
 			}
 			V = await panel();
 			V.renderTranscript();
-			const rbBtn = [...V.transcript.querySelectorAll("[data-rollback]")].reverse().find((b) => b.dataset.rollback === "pdh-rollback-test.md");
+			const rbBtn = [...V.transcript.querySelectorAll("[data-rollback]")].reverse().find((b) => b.dataset.rollback === rbName);
 			const rbCard = rbBtn?.closest(".tool-card");
 			check("agent 用 edit 改了笔记；卡片渲染 diff（+/-）与「回滚到编辑前」", rbDone && Boolean(rbBtn) && /dl add/.test(rbCard?.innerHTML ?? "") && /dl del/.test(rbCard?.innerHTML ?? ""), JSON.stringify({ rbDone, diff: Boolean(rbCard?.querySelector(".tc-diff")) }));
 			rbBtn?.click();
 			await sleep(600);
-			const rbModalText = document.querySelector(".modal-container .pdh-prompt")?.textContent ?? "";
-			const confirmBtn = [...document.querySelectorAll(".modal-container .pdh-prompt button")].find((b) => b.textContent === "覆盖回去");
+			const rbModalText = qAll(".modal-container .pdh-prompt")[0]?.textContent ?? "";
+			const confirmBtn = [...qAll(".modal-container .pdh-prompt button")].find((b) => b.textContent === "覆盖回去");
 			check("回滚前弹确认框（写明快照时间与文件）", Boolean(confirmBtn) && /用「文件恢复」在/.test(rbModalText), rbModalText.slice(0, 90));
 			confirmBtn?.click();
 			for (let i = 0; i < 40; i++) {
