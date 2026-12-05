@@ -133,6 +133,7 @@ if (cmd === "install") {
 		check("插件已加载", info.loaded, info.vault);
 		const P = app.plugins.plugins["pi-durable-host"];
 		if (P) {
+			const hadPanel = app.workspace.getLeavesOfType("pi-durable-host-panel").length > 0; // 用户开着的面板：跑完要原样留着
 			check("状态栏条目", info.statusItem);
 			check("两条命令已注册，没有「在 Web UI 中打开」（插件与 Web UI 并行隔离）", info.commands.length === 2 && !info.hasWebUiCommand, info.commands.join(","));
 			// 指向开发 daemon（结束时还原）
@@ -581,6 +582,9 @@ if (cmd === "install") {
 			P.settings.daemonRepo = savedRepo;
 			P.settings.daemonCommand = savedCmd;
 			P.settings.baseUrl = originalBase; P.reconfigure();
+			// 恢复面板原状：用户开着就开着（检查中途可能重开过），没开就关掉检查打开的
+			if (hadPanel) { if (!app.workspace.getLeavesOfType("pi-durable-host-panel").length) await app.commands.executeCommandById("pi-durable-host:open"); }
+			else for (const leaf of app.workspace.getLeavesOfType("pi-durable-host-panel")) leaf.detach();
 		}
 		return checks;
 	})()`);
