@@ -255,8 +255,9 @@ if (cmd === "install") {
 			check("命令自动继续并完成（工具卡片 ✅）", acard && acard.classList.contains("ok"), acard?.querySelector(".tc-status")?.textContent ?? "no card");
 			const left = ((await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json()).pending ?? []).filter((p) => String(p.command) === cmd).length;
 			check("待批清单已清空", left === 0 && (V.approvalsBox.style.display === "none" || !V.approvalsBox.textContent.includes(cmd)));
-			await sleep(700); // 通知 hide() 有淡出
-			check("批准后对应的常驻通知收起", !P.approvalNotices.has(cmd) && ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(cmd)), "tracked=" + P.approvalNotices.size);
+			let noticeGone = false;
+			for (let i = 0; i < 30 && !noticeGone; i++) { await sleep(100); noticeGone = ![...document.querySelectorAll(".notice")].some((n) => (n.textContent ?? "").includes(cmd)); } // 通知 hide() 有淡出
+			check("批准后对应的常驻通知收起", !P.approvalNotices.has(cmd) && noticeGone, "tracked=" + P.approvalNotices.size);
 			check("通知：回答完成（点击打开面板）", P.notices.some((n) => n.kind === "panel" && /回答完成/.test(n.text)), JSON.stringify(P.notices.slice(-2)).slice(0, 160));
 			// 异常结束通知：把会话的 maxTurns 压到 1，让需要两轮工具的 run 被上限终止（runFailure.reason = turn_limit）→ 通知打扰；之后恢复 maxTurns
 			const post = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());

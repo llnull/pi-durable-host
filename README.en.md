@@ -127,7 +127,7 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
   position is kept when content is prepended
 - **Start the daemon when it is not running**: set the daemon repo path in settings (start command defaults to `node host.js serve`, run
   through a login shell so your PATH applies; environment prefixes like `PI_DURABLE_DATA_DIR=…` work); when the daemon is unreachable the
-  panel shows "Start daemon"; output goes to `<repo>/data/plugin-start.log`, the process outlives Obsidian; refused inside a
+  panel shows "Start daemon"; output goes to `plugin-start.log` in the data directory (`PI_DURABLE_DATA_DIR=…` in the command wins, else `<repo>/data`), the process outlives Obsidian; refused inside a
   host-managed process (same rule as the CLI)
 - **Agent edits: visible and reversible**: `edit` tool cards show the +/- diff straight from the tool result; successful write / edit
   cards carry "roll back to before this edit", which restores the most recent snapshot before the edit from Obsidian's File Recovery
