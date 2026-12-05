@@ -119,8 +119,8 @@ daemon 里「对一个会话的观察」抽象成**流**：watch + transcript �
 - **归档回看**（issue #199）：边界 = 视图里最新一道分隔线的 `head`（与 `lib/format.js` 的 activeEntries 同源；分隔线条目本身
   可能在视图中部、落在尾部窗口之外，所以入口固定置顶一行），归档区置顶；`/api/entries?before=` 按会话分页，会话 / 边界变了归档作废（`archiveValid`）；
   清空前记录滚动位置与高度，补内容后把阅读位置顶回去
-- **一键启动 daemon**（issue #204）：`startPlan` 把「仓库路径 + 启动命令」变成登录 shell 命令（子 shell 里跑、输出重定向到
-  `<仓库>/data/plugin-start.log`，不能持管道——销毁管道会让 daemon 之后写 stderr 时 EPIPE 崩溃；不能用 `exec`——其后不能带环境变量前缀），
+- **一键启动 daemon**（issue #204）：`startPlan` 把「仓库路径 + 启动命令」变成登录 shell 命令（子 shell 里跑、输出重定向到数据目录的
+  `plugin-start.log`（命令里带 `PI_DURABLE_DATA_DIR=…` 就用它，否则 `<仓库>/data`），不能持管道——销毁管道会让 daemon 之后写 stderr 时 EPIPE 崩溃；不能用 `exec`——其后不能带环境变量前缀），
   detached + unref；轮询到可达为止，早退就读日志尾巴报错；`PI_DURABLE_HOSTED_BY` 下拒绝
 - **编辑的 diff 与回滚**（issue #203）：pi 的 `edit` 结果自带 `details.diff`，卡片直接渲染（`diffRows` / `diffHtml`）；`editTarget` 给出
   可回滚目标（path + 结果时间戳）；回滚 = 只读访问「文件恢复」的 IndexedDB（`<appId>-backup` / `backups` / `{ path, ts, data }`，运行时探测），

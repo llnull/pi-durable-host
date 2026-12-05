@@ -355,10 +355,14 @@ function startPlan({ hostedBy, repoPath, command, shell, platform = process.plat
 	if (!repo) return { ok: false, reason: "no-repo", detail: "还没填 daemon 仓库路径（插件设置 → daemon）" };
 	const cmd = String(command ?? "").trim();
 	if (!cmd) return { ok: false, reason: "no-command", detail: "启动命令是空的（插件设置 → daemon）" };
-	const logFile = `${repo.replace(/[\\/]+$/, "")}/data/plugin-start.log`; // 启动输出落文件：不用管道（销毁管道会让 daemon 之后写 stderr 时 EPIPE 崩溃）
+	// 日志随数据目录走：命令里带 PI_DURABLE_DATA_DIR=… 就用它（含引号写法），否则 <仓库>/data。启动输出落文件而不用管道
+	// （销毁管道会让 daemon 之后写 stderr 时 EPIPE 崩溃）
+	const envDir = (/[\t ]PI_DURABLE_DATA_DIR=(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/.exec(` ${cmd} `)?.slice(1).find(Boolean)) ?? null;
+	const logDir = (envDir ?? repo + "/data").replace(/[\\/]+$/, "") || "/";
+	const logFile = `${logDir}/plugin-start.log`;
 	const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
-	if (platform === "win32") return { ok: true, file: "cmd.exe", args: ["/c", `if not exist "${repo}\\data" mkdir "${repo}\\data" & (${cmd}) >> "${logFile}" 2>&1`], cwd: repo, logFile };
-	return { ok: true, file: shell || "/bin/sh", args: ["-lc", `mkdir -p ${q(repo + "/data")} && (${cmd}) >> ${q(logFile)} 2>&1`], cwd: repo, logFile }; // 子 shell 里跑（不能用 exec：exec 后不能带环境变量前缀）
+	if (platform === "win32") return { ok: true, file: "cmd.exe", args: ["/c", `if not exist "${logDir}" mkdir "${logDir}" & (${cmd}) >> "${logFile}" 2>&1`], cwd: repo, logFile };
+	return { ok: true, file: shell || "/bin/sh", args: ["-lc", `mkdir -p ${q(logDir)} && (${cmd}) >> ${q(logFile)} 2>&1`], cwd: repo, logFile }; // 子 shell 里跑（不能用 exec：exec 后不能带环境变量前缀）
 }
 /** 日志文件尾巴（启动失败时报错用）。 */
 function logTail(text, max = 400) {
