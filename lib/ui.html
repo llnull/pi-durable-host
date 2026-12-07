@@ -389,7 +389,7 @@
   <span class="chip" data-filter="errors">出错</span>
   <span class="chip" data-filter="tools">含工具调用</span>
   <span class="chip" data-filter="steer">转向</span>
-  <button class="mini" id="btnToggleAll" disabled title="展开/收起全部对话轮次">全部展开</button>
+  <button class="mini" id="btnToggleAll" disabled title="全部展开 / 全部收起：有展开的就收起，全收着的才展开">全部展开</button>
   <button class="mini" id="btnBottom">跳到最新 ↓</button>
   <button class="chip" id="chipFocus" title="专注模式：收起侧栏，收窄为阅读列宽（再次点击恢复）">专注</button>
 </div>
@@ -1066,14 +1066,11 @@ function render(view) {
     ].join(";")
     : "";
 
-  // 展开/收起一体按钮：展示将要执行的动作；搜索过滤中轮次被强制展开，按钮不可用
+  // 展开 / 收起全部是一体按钮：有展开的就显示「全部收起」，全收着才是「全部展开」。按「没全展开就显示全部展开」的话，
+  // 部分展开时明明有开着的却让你展开，想收起得点两次，和眼前对不上。状态在自动展开之后算（下面）；搜索过滤中轮次被强制展开，按钮不可用
   const runGroups = groups.filter((g) => g.type === "run");
   // 最后一轮 run（live tail 挂载点，可能与最后一个 group 不同——尾部可能是 epoch）
   const lastRunGroup = runGroups[runGroups.length - 1] ?? null;
-  const allOpen = runGroups.length > 0 && runGroups.every((g) => expanded.has(String(g.firstId)));
-  const toggleAllBtn = $("btnToggleAll");
-  toggleAllBtn.textContent = allOpen ? "全部收起" : "全部展开";
-  toggleAllBtn.disabled = !runGroups.length || Boolean(q);
 
   // 最后一轮（或新出现的轮次）自动展开
   if (groups.length) {
@@ -1084,6 +1081,9 @@ function render(view) {
       $("transcript").dataset.lastFirst = lastFirst;
     }
   }
+  const toggleAllBtn = $("btnToggleAll");
+  toggleAllBtn.textContent = runGroups.some((g) => expanded.has(String(g.firstId))) ? "全部收起" : "全部展开";
+  toggleAllBtn.disabled = !runGroups.length || Boolean(q);
 
   const t = $("transcript");
   const nearBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 160;
@@ -1529,11 +1529,12 @@ document.querySelectorAll(".chip").forEach((chip) => {
 });
 let searchTimer = null; // 搜索防抖（#27 P1）：高频键入时避免全量重算 hay 匹配
 $("search").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(rerender, 200); });
+// 全部展开 / 全部收起：一体按钮，与文字同一规则——有展开的就收起，全收着的才展开（与 Obsidian 插件同一套）
+const allRunGroups = () => groupRuns((lastView?.entries ?? []).filter((e) => e.kind !== "head")).filter((g) => g.type === "run");
 $("btnToggleAll").onclick = () => {
   if (!lastView) return;
-  const runs = groupRuns((lastView.entries ?? []).filter((e) => e.kind !== "head")).filter((g) => g.type === "run");
-  const allOpen = runs.length > 0 && runs.every((g) => expanded.has(String(g.firstId)));
-  if (allOpen) expanded.clear();
+  const runs = allRunGroups();
+  if (runs.some((g) => expanded.has(String(g.firstId)))) for (const g of runs) expanded.delete(String(g.firstId));
   else for (const g of runs) expanded.add(String(g.firstId));
   rerender();
 };
