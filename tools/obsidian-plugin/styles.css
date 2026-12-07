@@ -20,9 +20,26 @@
 .pdh-bind { padding: 6px 10px 0; }
 .pdh-transcript { display: flex; flex-direction: column; gap: 6px; }
 .pdh-older { align-self: center; font-size: var(--font-ui-smaller); }
-.pdh-run { display: flex; flex-direction: column; gap: 6px; }
-.pdh-run-meta { display: flex; gap: 10px; color: var(--text-faint); font-size: var(--font-ui-smaller); }
-.pdh-run-flags { color: var(--text-warning); }
+/* 轮次折叠：每轮一张卡片，默认只画一行头部（▸ 时间 · 提问 → 回答预览 · 统计），点开才画正文；最新一轮自动展开 */
+.pdh-run { border: 1px solid var(--background-modifier-border); border-radius: var(--radius-m); background: var(--background-primary); display: flex; flex-direction: column; }
+.pdh .pdh-run-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; text-align: left; background: transparent; border: 0; border-radius: var(--radius-m); box-shadow: none; color: var(--text-normal); font: inherit; cursor: pointer; }
+.pdh .pdh-run-head:hover { background: var(--background-modifier-hover); }
+.pdh .pdh-run-head:focus-visible { box-shadow: 0 0 0 2px var(--interactive-accent); }
+.pdh-run-caret { color: var(--text-faint); flex: none; width: 1em; text-align: center; }
+.pdh-run-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pdh-run-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.45; }
+.pdh-run-top { display: flex; align-items: baseline; gap: 6px; }
+.pdh-run-when { color: var(--text-faint); font-size: var(--font-ui-smaller); font-variant-numeric: tabular-nums; flex: none; }
+.pdh-run-prompt { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pdh-run-sub { display: flex; align-items: baseline; gap: 8px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.pdh-run-ans { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pdh-run-tag { color: var(--text-warning); font-size: var(--font-ui-smaller); flex: none; }
+.pdh-run-stats { color: var(--text-faint); font-size: var(--font-ui-smaller); white-space: nowrap; flex: none; margin-left: auto; padding-left: 8px; }
+.pdh-run-body { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px 8px 22px; border-top: 1px solid var(--background-modifier-border); }
+.pdh-run > .pdh-live { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px 8px 22px; border-top: 1px solid var(--background-modifier-border); }
+.pdh-head .pdh-run-toggle { margin-left: auto; flex: none; font-size: var(--font-ui-smaller); padding: 0 var(--size-4-2); }
+.pdh-archive-head { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.pdh-archive-head .pdh-btn { font-size: var(--font-ui-smaller); padding: 0 var(--size-4-2); }
 .pdh .msg { display: flex; }
 .pdh .msg.user { justify-content: flex-end; }
 .pdh .msg .bubble { max-width: 92%; border-radius: var(--radius-m); padding: 6px 10px; line-height: 1.55; }
@@ -106,4 +123,4 @@
 
 /* Obsidian 全局 user-select: none，只给它自己的内容区开 text——面板里的对话、待批、说明、命令面板要能选中拷贝 */
 .pdh .pdh-transcript, .pdh .pdh-transcript *, .pdh .pdh-approvals, .pdh .pdh-approvals *, .pdh .pdh-bind, .pdh .pdh-sub, .pdh .pdh-archive, .pdh .pdh-archive *, .pdh .pdh-palette, .pdh .pdh-palette * { user-select: text; -webkit-user-select: text; }
-.pdh button, .pdh .pdh-approval-btns * { user-select: none; -webkit-user-select: none; }
+.pdh button, .pdh .pdh-run-head *, .pdh .pdh-approval-btns * { user-select: none; -webkit-user-select: none; }
