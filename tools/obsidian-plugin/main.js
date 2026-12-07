@@ -145,7 +145,7 @@ function statusText({ connected, busy, waiting }) {
 }
 
 // ---------------------------------------------------------------------------
-// 面板的纯逻辑（帧应用 / 分组 / 尾部窗口 / 工具卡片 / 走秒）——与 lib/ui.html 的 applyEvent / groupRuns /
+// 面板的纯逻辑（帧应用 / 分组 / 尾部窗口 / 轮次折叠 / 工具卡片 / 走秒）——与 lib/ui.html 的 applyEvent / groupRuns /
 // toolCardHtml / elapsedParts 同源：插件复用 host 的 SSE 帧协议，不另造协议（issue #178）
 // ---------------------------------------------------------------------------
 
@@ -263,6 +263,137 @@ function groupRuns(entries) {
 function tailWindow(entries, limit) {
 	const n = Math.max(0, Number(limit) || 0);
 	return n > 0 && entries.length > n ? { items: entries.slice(-n), hidden: entries.length - n } : { items: entries, hidden: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// 轮次折叠：会话长了以后整屏都是工具卡片，没法浏览。每轮默认只画一行头部（时间 · 提问 → 回答预览 · 统计），点开才画正文；
+// 最新一轮自动展开（新出现的轮次也是），与 Web UI 的 run 展开 / 收起同义。状态归插件（面板关了再开还在），这里全是纯函数
+// ---------------------------------------------------------------------------
+
+/**
+ * 尾部窗口按条目裁、轮次按整轮算：跨过窗口起点的轮次只带窗口内的条目（items），但 firstId 仍是整轮的首条——
+ * 展开状态 / 自动展开 / 编号（no，按活跃段里的先后）都按它，否则一条长 run 超过窗口时最新一轮对不上号、永远不会自动展开。
+ */
+function tailGroups(entries, limit, groups = groupRuns(entries)) {
+	const win = tailWindow(entries, limit);
+	const from = entries.length - win.items.length; // 窗口起点在 entries 里的下标
+	const out = [];
+	let no = 0;
+	let i = 0;
+	for (const g of groups) {
+		const start = i;
+		i += g.entries.length;
+		if (g.type === "run") no++;
+		if (i <= from) continue; // 整轮都在窗口之前
+		out.push({ ...g, items: g.entries.slice(Math.max(0, from - start)), ...(g.type === "run" ? { no } : {}) });
+	}
+	return { groups: out, items: win.items, hidden: win.hidden };
+}
+
+/** markdown 拍平成一行纯文本（与 lib/ui.html 的 stripMd 同规则）：代码块留个 [代码] 标记，行内代码 / 链接只留文字。 */
+function stripMd(s) {
+	return String(s ?? "")
+		.replace(/```[\s\S]*?(?:```|$)/g, " [代码] ")
+		.replace(/`([^`]*)`/g, "$1")
+		.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/[*_~#>|]+/g, " ")
+		.replace(/^\s*&gt;/gm, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+/** 一行预览：拍平 markdown、压成一行、超长截断加省略号。 */
+function runPreview(text, max = 120) {
+	const flat = stripMd(text);
+	return flat.length > max ? flat.slice(0, max) + "…" : flat;
+}
+/** 提问时间（头部用）：今天只显示时分，今年的带月日，更早的带年份；没有 / 非法时间戳 → 空串。秒级时间戳也认。 */
+function fmtRunTime(ts, now = Date.now()) {
+	const n = Number(ts);
+	if (!Number.isFinite(n) || n <= 0) return "";
+	const d = new Date(n < 1e11 ? n * 1000 : n);
+	if (Number.isNaN(d.getTime())) return "";
+	const p = (x) => String(x).padStart(2, "0");
+	const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+	const today = new Date(now);
+	if (d.toDateString() === today.toDateString()) return hm;
+	const md = `${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+	return d.getFullYear() === today.getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}-${md} ${hm}`;
+}
+/**
+ * 轮次头部的模型：提问与最终回答的一行预览、统计（响应轮数 / 工具调用数）、转向标记、提问时间。
+ * 没有最终回答时 answer = null（进行中 / 没落下回答由视图区分）；title = 悬停提示用的全文。
+ */
+function runHeadModel(g, { no = 0, isOpen = false, busy = false, flags = [], now = Date.now() } = {}) {
+	const entries = g?.entries ?? [];
+	const promptEntry = entries.find((e) => e.kind === "pi.user");
+	let answer = null;
+	let turns = 0;
+	let tools = 0;
+	for (const e of entries) {
+		if (e.kind !== "pi.assistant") continue;
+		turns++;
+		for (const m of e.model ?? []) tools += asBlocks(m.content).filter((b) => b.type === "toolCall").length;
+		if (isFinalAnswer(e)) answer = textBlocks(e.model?.[0]?.content);
+	}
+	const promptFull = stripMd(promptEntry ? textBlocks(promptEntry.model?.[0]?.content) : "");
+	const answerFull = answer === null ? "" : stripMd(answer);
+	return {
+		firstId: g?.firstId ?? null,
+		no,
+		steer: Boolean(g?.steer),
+		open: Boolean(isOpen),
+		running: Boolean(busy),
+		prompt: runPreview(promptFull, 200) || "（无用户输入）",
+		answer: answer === null ? null : runPreview(answerFull, 80),
+		turns,
+		tools,
+		flags: [...flags],
+		time: fmtRunTime(promptEntry?.model?.[0]?.timestamp, now),
+		title: [promptFull.slice(0, 400), answerFull ? "→ " + answerFull.slice(0, 400) : "", ...flags].filter(Boolean).join("\n"),
+	};
+}
+
+/** 轮次展开状态：expanded = 展开的轮次首条 id；lastFirst = 最近一次自动展开的那一轮（只有新出现的轮次才再自动展开，用户收起的不反弹）；rev 每次变化 +1（对话区指纹用）。 */
+function newFold() {
+	return { expanded: new Set(), lastFirst: null, rev: 0 };
+}
+/** 点一轮的头部：展开 ↔ 收起。返回新状态，不改入参。 */
+function toggleRunFold(fold, firstId) {
+	const key = String(firstId);
+	const expanded = new Set(fold?.expanded ?? []);
+	if (expanded.has(key)) expanded.delete(key);
+	else expanded.add(key);
+	return { expanded, lastFirst: fold?.lastFirst ?? null, rev: (fold?.rev ?? 0) + 1 };
+}
+/** 把这些轮次全部展开 / 收起；不在 groups 里的（如归档区的轮次）不动。 */
+function foldRuns(fold, groups, open) {
+	const expanded = new Set(fold?.expanded ?? []);
+	for (const g of groups ?? []) {
+		if (g?.type !== "run") continue;
+		if (open) expanded.add(String(g.firstId));
+		else expanded.delete(String(g.firstId));
+	}
+	return { expanded, lastFirst: fold?.lastFirst ?? null, rev: (fold?.rev ?? 0) + 1 };
+}
+/**
+ * 「全部展开 / 全部收起」一体按钮（面板头部与归档区共用）：有展开的就该收起，全收着才是「全部展开」——按「没全展开就显示全部展开」
+ * 的话，部分展开时明明有开着的却还让你展开，想收起得点两次，和眼前对不上。没有轮次时不可用。
+ * 文字按看得见的轮次算（groups）、动作按全部轮次算（调用方传同一组或全部）：点了必有肉眼可见的变化，不会「点了没反应」。
+ */
+function foldToggleState(fold, groups) {
+	const runs = (groups ?? []).filter((g) => g?.type === "run");
+	const open = runs.filter((g) => fold?.expanded?.has(String(g.firstId))).length;
+	const collapse = open > 0;
+	return { total: runs.length, open, collapse, label: collapse ? "全部收起" : "全部展开", disabled: !runs.length };
+}
+/** 最新一轮（或新出现的轮次）自动展开——与 Web UI 同义。没变时原样返回。 */
+function autoExpandLastRun(fold, groups) {
+	const last = [...(groups ?? [])].reverse().find((g) => g?.type === "run");
+	const key = last ? String(last.firstId) : null;
+	if (!key || fold?.lastFirst === key) return fold ?? newFold();
+	const expanded = new Set(fold?.expanded ?? []);
+	expanded.add(key);
+	return { expanded, lastFirst: key, rev: (fold?.rev ?? 0) + 1 };
 }
 
 function esc(s) {
@@ -847,6 +978,7 @@ class PiView extends PiViewBase {
 		this.simpleEls = new Map(); // 简单区块缓存：key → { sig, el }
 		this.lastRenderSig = null; // 对话区指纹：没变就不动 DOM（选区保住）
 		this.forceRender = false;
+		this.runToggleSig = null; // 头部「全部展开 / 收起」按钮的指纹
 	}
 	getViewType() {
 		return VIEW_TYPE;
@@ -877,6 +1009,9 @@ class PiView extends PiViewBase {
 		const head = el.createDiv({ cls: "pdh-head" });
 		head.createSpan({ cls: "pdh-title", text: "Pi Durable Host" });
 		this.badge = head.createSpan({ cls: "pdh-badge" });
+		// 轮次折叠的总结入口（每轮头部也能单独点）：有展开的 →「全部收起」，全收着 →「全部展开」（见 foldToggleState）
+		this.runToggle = head.createEl("button", { cls: "pdh-btn pdh-run-toggle", text: "全部展开", attr: { type: "button" } });
+		this.runToggle.onclick = () => this.p.setRunsOpen(foldToggleState(this.p.fold, this.visibleRuns()).collapse ? false : true); // 动作按全部轮次
 		this.sub = head.createDiv({ cls: "pdh-sub" });
 		this.bindBox = el.createDiv({ cls: "pdh-bind" });
 		this.approvalsBox = el.createDiv({ cls: "pdh-approvals" });
@@ -1019,6 +1154,7 @@ class PiView extends PiViewBase {
 			archive ? archiveSig(archive) : "none",
 			archiveBoundary(view) ?? "",
 			this.p.judges.size,
+			this.p.fold.rev, // 轮次展开 / 收起
 		].join("|");
 	}
 	/** 简单区块（归档入口 / 归档区 / 「显示更早」/ 结束原因）按 key + 签名缓存；签名变了才重建。 */
@@ -1046,13 +1182,17 @@ class PiView extends PiViewBase {
 		if (!t) return;
 		const p = this.p;
 		const view = p.view;
+		const all = view?.entries ?? [];
+		const allGroups = groupRuns(all); // 活跃段里的全部轮次：自动展开 / 按钮的动作都按它算
+		const { groups, items, hidden } = tailGroups(all, this.limit, allGroups); // 条目按尾部窗口裁，轮次按整轮算
+		p.fold = autoExpandLastRun(p.fold, allGroups); // 最新一轮（或新出现的轮次）自动展开；变了 rev 才变，下面的指纹才会变
+		this.paintRunToggle(groups); // 按钮的文字按看得见的轮次算
 		const sig = this.renderSignature(view);
 		if (sig === this.lastRenderSig && !this.forceRender) return; // 没变：不动 DOM
 		this.lastRenderSig = sig;
 		this.forceRender = false;
 		const stick = t.scrollTop + t.clientHeight >= t.scrollHeight - 80; // 用户在底部才跟着滚
-		const top0 = t.scrollTop;
-		const h0 = t.scrollHeight;
+		const anchor = stick ? null : this.anchorAt(t); // 否则记住视口顶部处的区块：重排后放回原处（顶部补内容 / 上方折叠展开都不跳）
 		const desired = [];
 		if (!view) {
 			desired.push(this.cacheSimple("empty", p.conn?.exists ? "wait" : "unbound", () => document.createElement("div")));
@@ -1075,19 +1215,24 @@ class PiView extends PiViewBase {
 				return row;
 			}));
 		}
+		const aGroups = archive ? groupRuns(archive.entries) : [];
+		const aRuns = aGroups.filter((g) => g.type === "run");
+		const aOpen = aRuns.filter((g) => p.fold.expanded.has(String(g.firstId))).length; // 归档区默认全收起：几百条只留一排头部
 		if (archive && (archive.entries.length || !archive.hasMore)) {
-			desired.push(this.cacheSimple("archive-box", archiveSig(archive), () => {
+			desired.push(this.cacheSimple("archive-box", `${archiveSig(archive)}:${aOpen}`, () => {
 				const box = document.createElement("div");
 				box.addClass("pdh-archive");
 				if (archive.entries.length) {
-					box.createDiv({ cls: "pdh-archive-head", text: `📚 此前的对话 · 已加载 ${archive.entries.length} 条（在模型上下文之外，仅供回看）` });
+					const headRow = box.createDiv({ cls: "pdh-archive-head" });
+					headRow.createSpan({ text: `📚 此前的对话 · 已加载 ${archive.entries.length} 条（在模型上下文之外，仅供回看）` });
+					if (aRuns.length) headRow.appendChild(this.makeArchiveToggle(headRow, aGroups));
 					// 条目独立渲染，工具调用与结果在本批内配对
 					const aIndex = new Map();
 					const aCalls = new Map();
 					for (const e of archive.entries) this.indexEntry(e, aIndex, aCalls);
 					const actx = { resultIndex: aIndex, callIndex: aCalls, liveToolByCall: new Map(), ctx: { clock: p.clock, outputSeen: p.outputSeen, now: Date.now() } };
 					const list = box.createDiv({ cls: "pdh-archive-list" });
-					for (const e of archive.entries) list.appendChild(this.renderEntry(e, actx));
+					for (const g of aGroups) list.appendChild(this.renderGroup(g, { ...actx, open: g.type !== "run" || p.fold.expanded.has(String(g.firstId)) }));
 				}
 				const foot = box.createDiv({ cls: "pdh-archive-foot" });
 				if (archive.loading) foot.textContent = "加载中…";
@@ -1096,13 +1241,11 @@ class PiView extends PiViewBase {
 				return box;
 			}));
 		}
-		const all = view.entries ?? [];
-		const win = tailWindow(all, this.limit);
-		if (win.hidden > 0) {
-			desired.push(this.cacheSimple("older-btn", String(win.hidden), () => {
+		if (hidden > 0) {
+			desired.push(this.cacheSimple("older-btn", String(hidden), () => {
 				const b = document.createElement("button");
 				b.className = "pdh-btn pdh-older";
-				b.textContent = `显示更早（还有 ${win.hidden} 条）`;
+				b.textContent = `显示更早（还有 ${hidden} 条）`;
 				b.onclick = () => {
 					this.limit += TAIL_LIMIT;
 					this.forceRender = true;
@@ -1115,38 +1258,98 @@ class PiView extends PiViewBase {
 		const busy = Boolean(live.run);
 		const resultIndex = new Map();
 		const callIndex = new Map();
-		for (const e of win.items) this.indexEntry(e, resultIndex, callIndex);
+		for (const e of items) this.indexEntry(e, resultIndex, callIndex);
 		const liveToolByCall = new Map((live.tools ?? []).map((x) => [x.callId, x]));
 		const ctx = { clock: this.p.clock, outputSeen: this.p.outputSeen, now: Date.now() };
 		const lsig = liveSignature(live);
-		const groups = groupRuns(win.items);
 		if (!groups.length) desired.push(this.cacheSimple("no-entries", "1", () => document.createElement("div")));
 		if (!groups.length) {
 			desired.at(-1).className = "pdh-note";
 			desired.at(-1).textContent = "（暂无对话 · 在下方输入第一条指令）";
 		}
+		const lastRun = [...groups].reverse().find((g) => g.type === "run") ?? null;
 		for (const g of groups) {
-			const pending = g.entries.some((e) => hasToolCall(e) && (e.model ?? []).some((m) => asBlocks(m.content).some((b) => b.type === "toolCall" && !resultIndex.has(b.id))));
+			const running = g === lastRun && busy; // 实时区挂在最新一轮里
+			const open = g.type !== "run" || p.fold.expanded.has(String(g.firstId));
+			const pending = g.items.some((e) => hasToolCall(e) && (e.model ?? []).some((m) => asBlocks(m.content).some((b) => b.type === "toolCall" && !resultIndex.has(b.id))));
 			const judge = this.p.judges.get(String(g.firstId));
-			const gsig = `${g.type}:${g.entries.length}:${g.entries.at(-1)?.id}:${pending ? lsig : ""}:${judge?.flags?.length ?? 0}`;
+			const gsig = `${g.type}:${g.items.length}:${g.items.at(-1)?.id}:${pending ? lsig : ""}:${judge?.flags?.length ?? 0}:${open ? 1 : 0}:${g.no}`;
 			const cached = this.runEls.get(g.firstId);
+			let el;
 			if (cached && cached.sig === gsig && cached.el.isConnected) {
-				desired.push(cached.el); // 原节点原位置（reconcile 保证）：选区保住
-				continue;
+				el = cached.el; // 原节点原位置（reconcile 保证）：选区保住
+				if (cached.running !== running) el.querySelector(":scope > .pdh-run-head")?.replaceWith(this.makeRunHead(g, { open, running, judge })); // 头部的「进行中」只换头部，正文不动
+			} else {
+				el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig: lsig, judge, open, running });
 			}
-			const el = this.renderGroup(g, { resultIndex, callIndex, liveToolByCall, ctx, sig: lsig, judge });
-			this.runEls.set(g.firstId, { sig: gsig, el });
+			this.runEls.set(g.firstId, { sig: gsig, el, running });
+			if (running && open) {
+				// 实时区（流式生成 + 未落账的工具槽）每帧重画：只换它自己，不动这一轮已落账的条目
+				const liveEl = this.renderLive(live, { callIndex, liveToolByCall, ctx });
+				const old = el.querySelector(":scope > .pdh-live");
+				if (old) old.replaceWith(liveEl);
+				else el.appendChild(liveEl);
+			} else el.querySelector(":scope > .pdh-live")?.remove(); // run 结束 / 收起：实时区不在轮次之外留着
 			desired.push(el);
 		}
-		if (busy) desired.push(this.renderLive(live, { callIndex, liveToolByCall, ctx })); // 实时区每次重画（它本来就在变）
-		else if (live.runFailure) {
+		if (busy && !lastRun) desired.push(this.renderLive(live, { callIndex, liveToolByCall, ctx })); // 视图还没有条目时实时区单独画
+		if (!busy && live.runFailure) {
 			desired.push(this.cacheSimple("run-end", live.runFailure.reason, () => document.createElement("div")));
 			desired.at(-1).className = "pdh-note pdh-run-end";
 			desired.at(-1).textContent = `上一轮以「${live.runFailure.reason}」结束`;
 		}
 		this.reconcile(t, desired);
 		if (stick) t.scrollTop = t.scrollHeight;
-		else if (top0 > 0) t.scrollTop = top0 + (t.scrollHeight - h0); // 顶部补了归档内容：正在阅读的位置不跳走
+		else if (anchor) this.restoreAnchor(t, anchor);
+	}
+	/** 头部「全部展开 / 全部收起」：文字按尾部窗口里看得见的轮次算（lastGroups），动作按活跃段的全部轮次算——点了必有可见变化。 */
+	paintRunToggle(visible) {
+		const btn = this.runToggle;
+		if (!btn) return;
+		const st = foldToggleState(this.p.fold, visible);
+		const total = this.p.view ? groupRuns(this.p.view.entries ?? []) : [];
+		const sig = `${st.total}:${st.open}:${total.length}`;
+		if (sig === this.runToggleSig) return;
+		this.runToggleSig = sig;
+		btn.textContent = st.label;
+		btn.disabled = st.disabled;
+		btn.title = !st.total
+			? "还没有对话轮次"
+			: st.collapse
+				? `收起全部轮次（已展开 ${st.open} 轮，每轮只留一行头部）`
+				: `展开全部 ${total.length} 轮（含「显示更早」里藏着的）`;
+	}
+	visibleRuns() {
+		return tailGroups(this.p.view?.entries ?? [], this.limit).groups;
+	}
+	/** 归档区头部的一体按钮：按归档自己的轮次算，文字与动作同一组。 */
+	makeArchiveToggle(container, aGroups) {
+		const st = foldToggleState(this.p.fold, aGroups);
+		const b = container.createEl("button", { cls: "pdh-btn", text: st.label, attr: { type: "button" } });
+		b.title = st.collapse ? `收起归档的全部 ${st.total} 轮（已展开 ${st.open} 轮）` : `展开归档的全部 ${st.total} 轮`;
+		b.onclick = () => this.p.setRunsOpen(!st.collapse, aGroups);
+		return b;
+	}
+	/**
+	 * 阅读位置的锚：视口顶部处第一个完整可见的子区块（没有就取跨过视口顶的那一个）及其离视口顶的距离。
+	 * 重排后 restoreAnchor 把它放回原处——顶部补归档内容、上方的轮次折叠 / 展开都不跳；底部追加（流式）也不拉拽正在上翻的读者。
+	 */
+	anchorAt(t) {
+		const top = t.getBoundingClientRect().top;
+		let straddle = null;
+		for (const c of t.children) {
+			const r = c.getBoundingClientRect();
+			if (r.bottom <= top) continue; // 整个在视口上方
+			const rec = { el: c, key: c.dataset.key ?? c.dataset.first ?? "", offset: r.top - top };
+			if (r.top >= top - 1) return rec;
+			if (!straddle) straddle = rec;
+		}
+		return straddle;
+	}
+	restoreAnchor(t, a) {
+		const el = a.el.isConnected ? a.el : a.key ? [...t.children].find((c) => (c.dataset.key ?? c.dataset.first ?? "") === a.key) : null;
+		if (!el) return;
+		t.scrollTop += el.getBoundingClientRect().top - t.getBoundingClientRect().top - a.offset;
 	}
 	indexEntry(e, resultIndex, callIndex) {
 		if (e.kind === "pi.tool-result") {
@@ -1156,22 +1359,50 @@ class PiView extends PiViewBase {
 			for (const m of e.model ?? []) for (const b of asBlocks(m.content)) if (b.type === "toolCall" && b.id && !callIndex.has(b.id)) callIndex.set(b.id, b);
 		}
 	}
-	/** 一个轮次（或分隔线）的 DOM。已完成的轮次不可变，按签名复用。 */
+	/**
+	 * 一个轮次（或分隔线）的 DOM。轮次 = 一张卡片：头部一行（▸ 时间 · 提问 → 回答预览 · 统计；点了展开 / 收起）+ 展开时的正文。
+	 * 已完成的轮次不可变，按签名复用。头部按整轮算，正文只带尾部窗口里的条目。
+	 */
 	renderGroup(g, ctx) {
 		const el = document.createElement("div");
+		el.dataset.first = String(g.firstId);
 		if (g.type === "epoch") {
 			el.className = "pdh-epoch";
 			el.textContent = `— 上下文已${g.entry.kind === "pi.reset" ? "重置" : "压缩"} —`;
 			return el;
 		}
-		el.className = "pdh-run" + (g.steer ? " steer" : "");
-		if (g.steer || ctx.judge?.flags?.length) {
-			const meta = el.createDiv({ cls: "pdh-run-meta" });
-			if (g.steer) meta.createSpan({ text: "↳ 转向 / 追加指令" });
-			if (ctx.judge?.flags?.length) meta.createSpan({ cls: "pdh-run-flags", text: `⚠ 体检：${ctx.judge.flags.join("、")}` });
-		}
-		for (const e of g.entries) el.appendChild(this.renderEntry(e, ctx));
+		el.className = "pdh-run " + (ctx.open ? "open" : "closed") + (g.steer ? " steer" : "");
+		el.appendChild(this.makeRunHead(g, ctx));
+		if (!ctx.open) return el;
+		const body = el.createDiv({ cls: "pdh-run-body" });
+		for (const e of g.items ?? g.entries) body.appendChild(this.renderEntry(e, ctx));
 		return el;
+	}
+	/** 轮次头部按钮（点了展开 / 收起）：可单独替换——运行状态变化时只换它，正文不动。 */
+	makeRunHead(g, ctx) {
+		const head = document.createElement("button");
+		head.className = "pdh-run-head";
+		head.type = "button";
+		head.setAttribute("aria-expanded", ctx.open ? "true" : "false");
+		this.paintRunHead(head, runHeadModel(g, { no: g.no, isOpen: ctx.open, busy: ctx.running, flags: ctx.judge?.flags }));
+		head.onclick = () => this.p.toggleRun(g.firstId); // 同步重画（renderRuns），不等 rAF
+		return head;
+	}
+	/** 轮次头部：第一行 序号 · 时间 · 提问预览（粗）· 转向 / 体检标记；第二行 回答预览（或进行中 / 没有回答）+ 统计。全文在 title 里。 */
+	paintRunHead(head, m) {
+		head.createSpan({ cls: "pdh-run-caret", text: m.open ? "▾" : "▸" });
+		const main = head.createSpan({ cls: "pdh-run-main" });
+		const line1 = main.createSpan({ cls: "pdh-run-line pdh-run-top" }); // 弹性行：提问负责省略，序号 · 时间 / 标记固定可见
+		const when = [m.no ? `#${m.no}` : "", m.time].filter(Boolean).join(" · ");
+		if (when) line1.createSpan({ cls: "pdh-run-when", text: when });
+		line1.createSpan({ cls: "pdh-run-prompt", text: m.prompt });
+		if (m.steer) line1.createSpan({ cls: "pdh-run-tag", text: "↳ 转向 / 追加" });
+		if (m.flags.length) line1.createSpan({ cls: "pdh-run-tag warn", text: `⚠ 体检：${m.flags.join("、")}` });
+		const line2 = main.createSpan({ cls: "pdh-run-line pdh-run-sub" });
+		line2.createSpan({ cls: "pdh-run-ans", text: m.answer !== null ? `→ ${m.answer}` : m.running ? "⏳ 进行中…" : m.turns ? "（这一轮没有落下最终回答）" : "" });
+		const stats = [m.turns ? `${m.turns} 轮响应` : "", m.tools ? `${m.tools} 次工具` : ""].filter(Boolean).join(" · ");
+		if (stats) line2.createSpan({ cls: "pdh-run-stats", text: stats });
+		head.title = m.title;
 	}
 	renderEntry(e, ctx) {
 		const el = document.createElement("div");
@@ -1483,6 +1714,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.tasks = {}; // 任务图（待批 → 任务 → 会话 的归属用）
 		this.catalog = null; // 模型目录（GET /api/models，refreshStatus 时刷新）
 		this.archive = null; // 归档区（issue #199）：{ conv, before, entries, hasMore, loading }
+		this.fold = newFold(); // 轮次折叠：展开的轮次 / 最近自动展开的那一轮（面板关了再开还在；换会话重置）
 		this.customCommands = []; // pi prompts（GET /api/commands），打开面板时刷新
 		this.handshake = null;
 		this.prev = { busy: false, failure: null, waiting: 0 }; // 通知的转移检测基线
@@ -1714,6 +1946,21 @@ class PiDurableHostPlugin extends PiPluginBase {
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?._paint?.(this.conn);
 	}
 
+	// ---------- 轮次折叠：点轮次头部 / 面板头部「全部展开 · 收起」/ 归档区的轮次 ----------
+	/** 展开或收起一轮（firstId = 轮次首条 id）。改完同步重画：点击要立即响应，不等 rAF（窗口被遮挡时它不跑）。 */
+	toggleRun(firstId) {
+		this.fold = toggleRunFold(this.fold, firstId);
+		this.renderRuns();
+	}
+	/** 把这些轮次（默认当前视图里的全部轮次）全部展开 / 收起。 */
+	setRunsOpen(open, groups = groupRuns(this.view?.entries ?? [])) {
+		this.fold = foldRuns(this.fold, groups, open);
+		this.renderRuns();
+	}
+	renderRuns() {
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?.renderTranscript?.();
+	}
+
 	// ---------- 流（issue #185 / #178）：归插件所有 ----------
 	/** 流的键 = 地址 | token | 会话；键变了或还没连 → 连；不可达 / 未绑定 → 停。 */
 	ensureStream() {
@@ -1730,6 +1977,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.streamKey = key;
 		this.view = null;
 		this.handshake = null;
+		this.fold = newFold(); // 换了会话 / 地址：展开状态从头来（最新一轮仍会自动展开）
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) leaf.view?.onPluginFrame?.("view"); // 结构性重置
 		this.stream = new SessionStream({
 			EventSource: globalThis.EventSource,
@@ -2255,6 +2503,16 @@ module.exports.__internals = {
 	keyDecision,
 	lastAnswer,
 	liveSignature,
+	autoExpandLastRun,
+	fmtRunTime,
+	foldToggleState,
+	foldRuns,
+	newFold,
+	runHeadModel,
+	runPreview,
+	stripMd,
+	tailGroups,
+	toggleRunFold,
 	thinkingAfterModelChange,
 	thinkingOptions,
 	makeApi,

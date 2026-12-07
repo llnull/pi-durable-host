@@ -7,8 +7,10 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 75 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
-//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、agent 改笔记的 diff 与回滚（临时笔记）、归档分页回看（用重置造分隔线）、一键启动（会停掉再用插件拉起开发 daemon）（脚本在 7698 起 SSE 阻断代理）
+//                                                               在真实 Obsidian 里跑 90 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、agent 改笔记的 diff 与回滚（临时笔记）、归档分页回看（用重置造分隔线）、一键启动（会停掉再用插件拉起开发 daemon）（脚本在 7698 起 SSE 阻断代理）；
+//                                                               轮次折叠穿插在前半段：一体按钮（有展开的就显示「全部收起」）/ 点一次全收起 / 「全部展开」连藏着的轮次一起 / 点头部只动一轮且阅读位置不跳 / 新一轮自动展开、收起的不反弹 / 实时区挂在最新一轮里，归档区同样按轮次折叠
+//                                                               （多窗口时加 --window <保管库名>）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -214,6 +216,58 @@ if (cmd === "install") {
 			check("工具卡片：命令摊开 + 输出尾巴", /echo pdh-panel-/.test(card?.querySelector(".tc-cmd")?.textContent ?? "") && (card?.querySelector(".tc-out")?.textContent ?? "").includes(marker));
 			check("流式文本区出现过", sawStreaming);
 			check("助手最终回答已渲染（markdown）", [...V.contentEl.querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(marker)));
+			// 轮次折叠：每轮一张卡片，默认只画一行头部（序号 · 时间 · 提问 → 回答预览 · 统计），最新一轮自动展开（实时区挂在它里面）；
+			// 点头部展开 / 收起；头部一体按钮：有展开的就显示「全部收起」、全收着才是「全部展开」（按「没全展开就显示全部展开」的话，部分展开时
+			// 明明有开着的却让你展开，想收起得点两次——用户报告的问题），文字按看得见的轮次算、动作按全部轮次算（点了必有可见变化）；
+			// 视口里正在看的轮次不因上方折叠 / 展开而跳走
+			{
+				const runs = () => [...V.transcript.querySelectorAll(":scope > .pdh-run")];
+				const lastRun = () => runs().at(-1);
+				const head = (r) => r.querySelector(":scope > .pdh-run-head");
+				const body = (r) => r.querySelector(":scope > .pdh-run-body");
+				const isOpen = (r) => Boolean(r) && r.classList.contains("open") && head(r).getAttribute("aria-expanded") === "true";
+				const btn = V.runToggle;
+				const visibleOpen = () => runs().filter((r) => r.classList.contains("open")).length;
+				check("轮次折叠：最新一轮自动展开（正文挂在这一轮里），头部是按钮、带序号 · 时间 · 提问预览 → 回答预览 · 统计", runs().length >= 2 && isOpen(lastRun()) && Boolean(body(lastRun())) && [...body(lastRun()).querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(marker)) && runs().every((r) => head(r)?.tagName === "BUTTON" && /^#[0-9]+ · /.test(head(r).querySelector(".pdh-run-when")?.textContent ?? "") && head(r).querySelector(".pdh-run-prompt")?.textContent.length > 0) && /轮响应 · [0-9]+ 次工具/.test(head(lastRun()).querySelector(".pdh-run-stats")?.textContent ?? "") && /^→ /.test(head(lastRun()).querySelector(".pdh-run-ans")?.textContent ?? ""), JSON.stringify(runs().map((r) => head(r).innerText.replace(/\s+/g, " ").slice(0, 70))));
+				// 归一：只剩最新一轮开着（上一轮检查可能留下别的开着的）
+				if (visibleOpen() > 1) { btn.click(); await sleep(80); }
+				if (visibleOpen() === 0) { head(lastRun()).click(); await sleep(80); }
+				check("头部一体按钮：有展开的就显示「全部收起」（只有最新一轮开着时也是），不再是「全部展开」", visibleOpen() === 1 && btn.textContent === "全部收起" && btn.disabled === false, JSON.stringify({ btn: btn.textContent, open: visibleOpen() }));
+				btn.click(); await sleep(80);
+				check("点一次「全部收起」就全收起（不用点两次）：每轮只剩头部、正文不画，按钮变「全部展开」", visibleOpen() === 0 && btn.textContent === "全部展开" && runs().length >= 2 && runs().every((r) => r.classList.contains("closed") && !body(r) && !r.querySelector(".pdh-live")), JSON.stringify({ btn: btn.textContent, open: visibleOpen(), runs: runs().length }));
+				btn.click(); await sleep(80);
+				check("点「全部展开」：每轮都画出正文（提问气泡 + 历史回答），按钮变「全部收起」", btn.textContent === "全部收起" && runs().every((r) => isOpen(r) && body(r)) && V.transcript.querySelectorAll(".pdh-run-body > .msg.user").length >= runs().length - 1 && V.transcript.querySelectorAll(".msg.agent .e-body.md").length >= 2, JSON.stringify({ btn: btn.textContent, runs: runs().length, users: V.transcript.querySelectorAll(".pdh-run-body > .msg.user").length, md: V.transcript.querySelectorAll(".msg.agent .e-body.md").length }));
+				// 「全部展开」连「显示更早」里藏着的轮次一起展开（动作按全部轮次算）：点开「显示更早」后新露出的轮次也都是展开的，按钮不会翻回「全部展开」
+				const olderBtn = V.transcript.querySelector('[data-key="older-btn"]');
+				const runsBefore = runs().length;
+				if (olderBtn) { olderBtn.click(); await sleep(80); }
+				check("「全部展开」连「显示更早」里藏着的轮次一起展开：点开后新露出的轮次也都展开着，按钮仍是「全部收起」", btn.textContent === "全部收起" && (!olderBtn || (runs().length > runsBefore && runs().every((r) => isOpen(r) && body(r)))), JSON.stringify({ older: Boolean(olderBtn), runsBefore, runsAfter: runs().length, btn: btn.textContent }));
+				// 阅读位置：滚到中间，收起 / 展开视口上方的那一轮，视口里的轮次不动
+				const t = V.transcript;
+				t.scrollTop = Math.round((t.scrollHeight - t.clientHeight) / 2);
+				const tTop = t.getBoundingClientRect().top;
+				const above = runs().filter((r) => r.getBoundingClientRect().bottom <= tTop);
+				const anchorEl = [...t.children].find((c) => c.classList.contains("pdh-run") && c.getBoundingClientRect().top >= tTop - 1) ?? null;
+				const a0 = anchorEl?.getBoundingClientRect().top ?? null;
+				const target = above.at(-1);
+				head(target).click(); await sleep(80); // 收起（这一轮的 DOM 会重建，之后按 firstId 重新找）
+				const closedNow = runs().find((r) => r.dataset.first === target.dataset.first);
+				const a1 = anchorEl.isConnected ? anchorEl.getBoundingClientRect().top : null;
+				const othersOpen = runs().filter((r) => r !== closedNow).every((r) => isOpen(r));
+				const btnAfterClose = btn.textContent; // 其余都开着 → 仍是「全部收起」
+				head(closedNow).click(); await sleep(80); // 再展开
+				const reopened = runs().find((r) => r.dataset.first === target.dataset.first);
+				const btnAfterReopen = btn.textContent;
+				const a2 = anchorEl.isConnected ? anchorEl.getBoundingClientRect().top : null;
+				check("点轮次头部收起 / 展开只动这一轮；其余开着时按钮一直是「全部收起」；视口里的轮次不跳（阅读位置保持）", above.length > 0 && Boolean(anchorEl) && closedNow.classList.contains("closed") && !body(closedNow) && othersOpen && btnAfterClose === "全部收起" && isOpen(reopened) && Boolean(body(reopened)) && btnAfterReopen === "全部收起" && Math.abs(a1 - a0) <= 2 && Math.abs(a2 - a0) <= 2, JSON.stringify({ above: above.length, a0, a1, a2, first: target.dataset.first, closed: closedNow.classList.contains("closed"), noBody: !body(closedNow), othersOpen, btnAfterClose, reopened: isOpen(reopened) && Boolean(body(reopened)), btnAfterReopen }));
+				// 用户报的场景：只有最新一轮开着 → 按钮显示「全部收起」→ 点一次全收起
+				btn.click(); await sleep(80);
+				head(lastRun()).click(); await sleep(80);
+				const oneOpen = btn.textContent === "全部收起" && visibleOpen() === 1 && runs().slice(0, -1).every((r) => r.classList.contains("closed") && !body(r)) && isOpen(lastRun());
+				btn.click(); await sleep(80);
+				check("只有最新一轮开着 → 按钮显示「全部收起」→ 点一次全收起（用户报的「得点多次才对上」）", oneOpen && visibleOpen() === 0 && btn.textContent === "全部展开", JSON.stringify({ oneOpen, btn: btn.textContent, open: visibleOpen() }));
+				head(lastRun()).click(); await sleep(80); // 后面的检查要用到最新一轮的正文
+			}
 			// 文字可选中 / 拷贝：Obsidian 全局 user-select:none，面板要自己开 text；选区在轮询刷新与 live 帧之后保持（原地 reconcilation）
 			{
 				const bubble = [...V.transcript.querySelectorAll(".msg.agent .e-body.md")].find((el) => el.textContent.trim().length > 12);
@@ -249,13 +303,21 @@ if (cmd === "install") {
 			const title = ((noteText.split("\\n").find((l) => /^#\\s+/.test(l)) ?? noteText.split("\\n").find((l) => l.trim()) ?? "").replace(/^#+\\s*/, "").trim());
 			let answer = "";
 			if (note && title) {
-					const nl = app.workspace.getLeaf("tab");
+				const nl = app.workspace.getLeaf("tab");
 				await nl.openFile(note);
 				await sleep(300);
+				// 先收起最新一轮（状态归插件，面板没开着也生效）：新出现的轮次要自动展开，而用户收起过的旧轮次保持收起
+				[...V.transcript.querySelectorAll(":scope > .pdh-run")].at(-1)?.querySelector(":scope > .pdh-run-head")?.click();
 				await P.ask(I.askAboutNote({ path: note.path, question: "这篇笔记的一级标题是什么？只回复标题文字，不要加 # 号。" }));
+				const usersBefore = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").length;
+				let sawRun = false;
+				const askedAt = Date.now();
 				for (let i = 0; i < 400 && !overtime(); i++) {
 					await sleep(200);
-					if (!P.view?.docs?.["pi.live"]?.run && (P.view?.entries ?? []).some((e) => e.kind === "pi.assistant" && JSON.stringify(e.model ?? []).includes(title.slice(0, 12)))) break;
+					// 只认这一轮的新条目：视图里旧回答早就含标题，拿全视图匹配会在这轮还没开始时就误判完成
+					if (P.view?.docs?.["pi.live"]?.run) sawRun = true;
+					const users = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").length;
+					if (users > usersBefore && !P.view?.docs?.["pi.live"]?.run && (sawRun || Date.now() - askedAt > 3000)) break;
 				}
 				answer = (await P.getLastAnswer()) ?? "";
 				nl.detach();
@@ -266,6 +328,17 @@ if (cmd === "install") {
 			check("就当前笔记提问：只发路径 + 问题，笔记正文不在请求里", Boolean(note) && noteText.length > 80 && !JSON.stringify(askEntry?.model ?? []).includes(noteText.slice(20, 80)));
 			V.renderTranscript();
 			check("工具卡片里有 read（agent 自己读笔记）", [...V.contentEl.querySelectorAll(".tc-name")].some((el) => /read/.test(el.textContent)));
+			// 轮次折叠：新出现的轮次自动展开、用户收起过的保持收起；运行中实时区挂在最新一轮里；用户收起最新一轮后刷新 / live 帧不把它弹回去
+			{
+				const runs = () => [...V.transcript.querySelectorAll(":scope > .pdh-run")];
+				const last = () => runs().at(-1);
+				const head = (r) => r.querySelector(":scope > .pdh-run-head");
+				check("新出现的轮次自动展开（用户收起过的保持收起）", runs().length >= 3 && last().classList.contains("open") && Boolean(last().querySelector(":scope > .pdh-run-body .tc-name")) && runs().slice(0, -1).every((r) => r.classList.contains("closed")), JSON.stringify({ runs: runs().length, open: runs().filter((r) => r.classList.contains("open")).length }));
+				head(last()).click(); await sleep(80);
+				await P.refreshStatus(); await sleep(150); V.renderTranscript();
+				check("用户收起的最新一轮：刷新之后仍然收起（不反弹）", runs().at(-1).classList.contains("closed") && runs().every((r) => r.classList.contains("closed")), JSON.stringify({ fold: P.fold.lastFirst, last: runs().at(-1).dataset.first }));
+				head(runs().at(-1)).click(); await sleep(80); // 展开回去：后面的检查要用到最新一轮的正文
+			}
 			// 审批：危险命令 → 待批（本会话）→ 面板清单 + 通知 → 批准并继续 → 唤醒 → run 完成
 			const cmd = "rm -rf /tmp/pdh-approve-" + Date.now();
 			// 清掉此前中断的运行留下的同名待批（按前缀），本轮只按精确命令匹配
@@ -273,13 +346,17 @@ if (cmd === "install") {
 			V.textarea.value = "用 bash 工具原样执行下面这一条命令（目录不存在也没关系），不要加任何别的参数或重定向，然后只回复 done：" + cmd;
 			await V.send("send");
 			let pendingItem = null;
+			let sawLiveInRun = false;
 			for (let i = 0; i < 400 && !overtime(); i++) {
 				await sleep(200);
 				const ap = await (await fetch(${JSON.stringify(base)} + "/api/approvals")).json();
 				pendingItem = (ap.pending ?? []).find((p) => String(p.command) === cmd);
+				V.renderTranscript(); // 窗口被遮挡时 rAF 不跑：同步渲染一帧再看
+				if (V.transcript.querySelector(".pdh-run.open > .pdh-live")) sawLiveInRun = true; // 实时区挂在最新一轮里（折叠时一起收起）
 				if (pendingItem && pendingItem.state === "waiting") break;
 			}
 			check("危险命令被拦下 → 待批（state=waiting）", pendingItem?.state === "waiting", JSON.stringify(pendingItem ?? null).slice(0, 160));
+			check("运行中：实时区（未落账的工具槽 / 流式）挂在最新一轮里面，不在轮次之外", sawLiveInRun && !V.transcript.querySelector(":scope > .pdh-live"), "saw=" + sawLiveInRun);
 			await P.refreshStatus();
 			check("面板待批清单列出它（本会话）", [...V.approvalsBox.querySelectorAll(".pdh-approval-cmd")].some((el) => el.textContent === cmd));
 			check("状态栏 / 徽标 = 等待审批", /等待审批/.test(P.statusItem?.textContent ?? "") && /等待审批/.test(V.badge.textContent), P.statusItem?.textContent + " / " + V.badge.textContent);
@@ -556,11 +633,13 @@ if (cmd === "install") {
 			const freshSnap = snaps?.some((s) => s.ts >= rbCreatedAt && s.data.includes("原始内容")) === true;
 			check("能读到「文件恢复」的快照（只读它的 IndexedDB；本轮新建后的那份）", freshSnap, JSON.stringify({ n: snaps?.length ?? null, fresh: snaps?.filter((s) => s.ts >= rbCreatedAt).length ?? 0 }));
 			const beforeText = await app.vault.read(rbNote);
+			const entsBefore = (P.view?.entries ?? []).length;
 			await P.ask("用 edit 工具把笔记 " + rbName + " 里的「第二行：原始内容。」改成「第二行：被 agent 改过。」，只做这一处修改，然后回复 done。");
 			let rbDone = false;
 			for (let i = 0; i < 300 && !overtime(); i++) {
 				await sleep(200);
-				if (!P.view?.docs?.["pi.live"]?.run && /被 agent 改过/.test(await app.vault.read(rbNote))) { rbDone = true; break; }
+				// 文件落盘 ≠ 结果条目已到视图：要等本轮的 tool-result 也进了视图，卡片才有 diff 与「回滚到编辑前」
+				if (!P.view?.docs?.["pi.live"]?.run && /被 agent 改过/.test(await app.vault.read(rbNote)) && (P.view?.entries ?? []).slice(entsBefore).some((e) => e.kind === "pi.tool-result")) { rbDone = true; break; }
 			}
 			V = await panel();
 			V.renderTranscript();
@@ -604,7 +683,19 @@ if (cmd === "install") {
 			check("归档分页加载到最早：条目 id 全部小于边界", arch && arch.hasMore === false && arch.entries.length > 0 && arch.entries.every((e) => e.id < boundary), JSON.stringify({ pages, count: arch?.entries?.length, hasMore: arch?.hasMore }));
 			V.renderTranscript();
 			const archBox = V.transcript.querySelector(".pdh-archive");
-			check("面板归档区：头部标明只读、条目已渲染、脚注「已是最早」", archBox && /此前的对话 · 已加载/.test(archBox.querySelector(".pdh-archive-head")?.textContent ?? "") && archBox.querySelectorAll(".pdh-archive-list > *").length === arch.entries.length && /已是最早/.test(archBox.querySelector(".pdh-archive-foot")?.textContent ?? ""), archBox?.textContent.slice(0, 80));
+			const aRuns = () => [...V.transcript.querySelectorAll(".pdh-archive-list > .pdh-run")];
+			const aGroups = I.groupRuns(arch.entries).filter((g) => g.type === "run");
+			const archBtn = () => V.transcript.querySelector(".pdh-archive-head .pdh-run-toggle, .pdh-archive-head .pdh-btn");
+			const aOpenCount = () => aRuns().filter((r) => r.classList.contains("open")).length;
+			check("面板归档区：头部标明只读、脚注「已是最早」；按轮次折叠，默认全收起（几百条只留一排头部），按钮「全部展开」", archBox && /此前的对话 · 已加载/.test(archBox.querySelector(".pdh-archive-head")?.textContent ?? "") && /已是最早/.test(archBox.querySelector(".pdh-archive-foot")?.textContent ?? "") && aRuns().length === aGroups.length && aRuns().length > 0 && aOpenCount() === 0 && aRuns().every((r) => !r.querySelector(":scope > .pdh-run-body")) && archBtn()?.textContent === "全部展开", JSON.stringify({ runs: aRuns().length, entries: arch.entries.length, btn: archBtn()?.textContent }));
+			aRuns()[0].querySelector(":scope > .pdh-run-head").click(); await sleep(100);
+			check("归档轮次点开画出它的条目（工具结果并入卡片，其余仍收起）；有开着的 → 按钮「全部收起」", aRuns()[0].classList.contains("open") && aRuns()[0].querySelectorAll(":scope > .pdh-run-body > *").length === aGroups[0].entries.length && aRuns().slice(1).every((r) => r.classList.contains("closed")) && archBtn()?.textContent === "全部收起", JSON.stringify({ got: aRuns()[0].querySelectorAll(":scope > .pdh-run-body > *").length, want: aGroups[0].entries.length, btn: archBtn()?.textContent }));
+			archBtn().click(); await sleep(200);
+			check("归档「全部收起」：点一次全收起，按钮变「全部展开」", aOpenCount() === 0 && aRuns().every((r) => !r.querySelector(":scope > .pdh-run-body")) && archBtn()?.textContent === "全部展开", archBtn()?.textContent);
+			archBtn().click(); await sleep(400);
+			check("归档「全部展开」：每轮都有正文，按钮变「全部收起」", aRuns().every((r) => r.classList.contains("open") && r.querySelector(":scope > .pdh-run-body")) && archBtn()?.textContent === "全部收起" && V.transcript.querySelectorAll(".pdh-archive .msg.user").length >= aGroups.length - 1, JSON.stringify({ runs: aRuns().length, users: V.transcript.querySelectorAll(".pdh-archive .msg.user").length }));
+			archBtn().click(); await sleep(200);
+			check("归档再点「全部收起」：全收起", aOpenCount() === 0 && archBtn()?.textContent === "全部展开", archBtn()?.textContent);
 			P.archive = null;
 			V.renderTranscript();
 			V.transcript.scrollTop = Math.max(0, Math.round((V.transcript.scrollHeight - V.transcript.clientHeight) / 2));

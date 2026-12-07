@@ -497,3 +497,111 @@ test("一键启动 daemon（issue #204）：启动计划（托管环境拒绝 / 
 	assert.equal(I.startupErrorSummary(""), "");
 	assert.equal(I.START_WAIT.maxMs >= 10_000, true);
 });
+
+test("轮次折叠：尾部窗口按条目裁、轮次按整轮算（跨窗口的轮次 firstId / 编号不变）；头部模型（预览 / 统计 / 时间）；展开状态（点头部 / 全部 / 最新一轮自动展开且用户收起的不反弹）", () => {
+	const u = (id, t, ts) => ({ id, kind: "pi.user", model: [{ content: [{ type: "text", text: t }], timestamp: ts }] });
+	const a = (id, t) => ({ id, kind: "pi.assistant", model: [{ content: [{ type: "text", text: t }] }] });
+	const tool = (id, cid) => ({ id, kind: "pi.assistant", model: [{ content: [{ type: "toolCall", id: cid, name: "bash", arguments: {} }] }] });
+	const res = (id, cid) => ({ id, kind: "pi.tool-result", model: [{ toolCallId: cid, toolName: "bash", isError: false, content: [] }] });
+	// 尾部窗口：条目裁到窗口，轮次仍是整轮（firstId / 编号按活跃段里的先后）
+	const entries = [u(1, "q1"), a(2, "a1"), u(3, "q2"), tool(4, "c1"), res(5, "c1"), u(6, "q3"), a(7, "a3")];
+	const tg = I.tailGroups(entries, 10);
+	assert.deepEqual(tg.groups.map((g) => [g.type, g.firstId, g.items.length, g.no]), [["run", 1, 2, 1], ["run", 3, 3, 2], ["run", 6, 2, 3]]);
+	assert.equal(tg.hidden, 0);
+	const cut = I.tailGroups(entries, 3); // 窗口 = [5, 6, 7]：第 2 轮被裁掉前半，firstId 仍是 3（否则它对不上展开状态）
+	assert.deepEqual(cut.items.map((e) => e.id), [5, 6, 7]);
+	assert.equal(cut.hidden, 4);
+	assert.deepEqual(cut.groups.map((g) => [g.firstId, g.items.map((e) => e.id), g.no]), [[3, [5], 2], [6, [6, 7], 3]]);
+	assert.deepEqual(I.tailGroups(entries, 1).groups.map((g) => [g.firstId, g.items.length]), [[6, 1]], "窗口里只有最后一条：仍属于第 3 轮");
+	assert.deepEqual(I.tailGroups([], 60), { groups: [], items: [], hidden: 0 });
+	const withEpoch = I.tailGroups([{ id: 60, head: 50, kind: "pi.compaction" }, u(61, "q"), a(62, "x")], 60);
+	assert.deepEqual(withEpoch.groups.map((g) => [g.type, g.firstId, g.no]), [["epoch", 60, undefined], ["run", 61, 1]]);
+	// 头部模型：markdown 拍平成一行预览、最终回答预览、统计、转向、提问时间（今天 / 今年 / 更早）
+	const now = new Date(2026, 11, 5, 13, 30).getTime();
+	const today = new Date(2026, 11, 5, 9, 5).getTime();
+	const m = I.runHeadModel({ type: "run", firstId: 6, steer: false, entries: [u(6, "## 把 **这篇** `note.md` 总结\n\n```js\ncode\n```", today), a(7, "1. 第一点\n2. 第二点")] }, { no: 3, isOpen: true, now });
+	assert.equal(m.prompt, "把 这篇 note.md 总结 [代码]", "代码块留标记、行内代码 / 强调只留文字、空白压成一行");
+	assert.equal(m.answer, "1. 第一点 2. 第二点");
+	assert.equal(m.turns, 1);
+	assert.equal(m.tools, 0);
+	assert.equal(m.time, "09:05");
+	assert.equal(m.open, true);
+	assert.equal(m.running, false);
+	assert.ok(m.title.startsWith("把 这篇 note.md 总结 [代码]\n→ 1. 第一点 2. 第二点"), m.title);
+	const m2 = I.runHeadModel({ type: "run", firstId: 1, steer: true, entries: [u(1, "q", new Date(2026, 0, 2, 8, 7).getTime()), tool(2, "c1"), tool(3, "c2"), res(4, "c1"), res(5, "c2"), a(6, "done")] }, { flags: ["too-many-tools"] });
+	assert.deepEqual([m2.prompt, m2.answer, m2.turns, m2.tools, m2.steer, m2.time, m2.flags, m2.running], ["q", "done", 3, 2, true, "01-02 08:07", ["too-many-tools"], false]);
+	assert.ok(m2.title.endsWith("\ntoo-many-tools"), "体检标记进悬停提示");
+	const long = "很长".repeat(100);
+	assert.equal(I.runHeadModel({ entries: [u(1, "很长".repeat(101)), a(2, long)] }).prompt.length, 201, "预览截断加省略号");
+	assert.equal(I.runHeadModel({ entries: [u(1, long), a(2, long)] }).prompt.length, 200, "正好 200 字不截断（CSS 负责省略）");
+	assert.equal(I.runHeadModel({ entries: [u(1, "q")] }).answer, null, "没有最终回答");
+	assert.equal(I.runHeadModel({ entries: [u(1, "q"), tool(2, "c1")] }, { busy: true }).running, true);
+	assert.equal(I.runHeadModel({ type: "run", firstId: 5, entries: [a(5, "x")] }).prompt, "（无用户输入）", "窗口裁掉了提问 / 本来就没有用户输入");
+	assert.equal(I.runHeadModel({ type: "run", firstId: 5, entries: [a(5, "x", 1796446402)] }).time, "", "没有时间戳");
+	assert.equal(I.fmtRunTime(new Date(2025, 11, 31, 23, 59).getTime(), now), "2025-12-31 23:59", "更早的年份带年份");
+	assert.equal(I.fmtRunTime(1796446402, now), I.fmtRunTime(1796446402000, now), "秒级时间戳也认：与毫秒写法结果相同");
+	assert.notEqual(I.fmtRunTime(1796446402, now), "");
+	assert.equal(I.fmtRunTime("x", now), "");
+	assert.equal(I.fmtRunTime(0, now), "");
+	assert.equal(I.stripMd(null), "");
+	assert.equal(I.runPreview("a".repeat(130), 10), "a".repeat(10) + "…");
+	// 展开状态：最新一轮自动展开；点头部切换；全部展开 / 收起只动给的轮次；用户收起的最新一轮不反弹；新的一轮出现才再自动展开
+	let fold = I.newFold();
+	assert.deepEqual(fold, { expanded: new Set(), lastFirst: null, rev: 0 });
+	fold = I.autoExpandLastRun(fold, tg.groups);
+	assert.deepEqual(fold, { expanded: new Set(["6"]), lastFirst: "6", rev: 1 }, "最新一轮自动展开");
+	assert.equal(I.autoExpandLastRun(fold, tg.groups), fold, "没变时原样返回");
+	assert.deepEqual(I.autoExpandLastRun(null, []), I.newFold(), "没有轮次 / 没有状态也不出错");
+	fold = I.toggleRunFold(fold, 1);
+	assert.deepEqual([...fold.expanded], ["6", "1"]);
+	assert.equal(fold.rev, 2);
+	fold = I.toggleRunFold(fold, "6");
+	assert.deepEqual([...fold.expanded], ["1"], "点头部收起最新一轮");
+	assert.equal(I.autoExpandLastRun(fold, tg.groups), fold, "仍是最新一轮：不反弹（用户收起的）");
+	// 一体按钮：有展开的就显示「全部收起」，全收着才是「全部展开」——按「没全展开就显示全部展开」的话，部分展开时明明有开着的却让你展开，
+	// 想收起得点两次，和眼前对不上（用户报告的真实问题）
+	const tog = (f, g) => I.foldToggleState(f, g);
+	assert.deepEqual(tog(fold, tg.groups), { total: 3, open: 1, collapse: true, label: "全部收起", disabled: false }, "部分展开（只有最新一轮开着）→ 收起");
+	fold = I.foldRuns(fold, tg.groups, true);
+	assert.equal(tog(fold, tg.groups).label, "全部收起", "全部展开 → 收起");
+	assert.deepEqual([...fold.expanded].sort(), ["1", "3", "6"]);
+	fold = I.foldRuns(fold, [tg.groups[1]], false);
+	assert.deepEqual([...fold.expanded].sort(), ["1", "6"], "只收起给的轮次");
+	assert.equal(tog(fold, tg.groups).label, "全部收起");
+	assert.deepEqual(tog(I.newFold(), tg.groups), { total: 3, open: 0, collapse: false, label: "全部展开", disabled: false }, "全收着 → 展开");
+	assert.deepEqual(tog(I.newFold(), []), { total: 0, open: 0, collapse: false, label: "全部展开", disabled: true }, "没有轮次：不可用");
+	assert.equal(tog(null, tg.groups).disabled, false, "没有状态也不出错");
+	// 文字按看得见的轮次算（插件里传尾部窗口内的轮次）：只有藏着的轮次展开着、看得见的全收着 → 仍是「全部展开」，点了必有可见变化
+	assert.equal(tog(I.foldRuns(I.newFold(), [{ type: "run", firstId: 8, entries: [] }], true), tg.groups).label, "全部展开", "只有藏着的展开着 → 按看得见的算：展开");
+	assert.equal(tog(I.foldRuns(I.newFold(), [{ type: "run", firstId: 8, entries: [] }], true), tg.groups).open, 0);
+	const groups4 = [...tg.groups, { type: "run", firstId: 8, entries: [u(8, "q4")] }];
+	const fold2 = I.autoExpandLastRun(fold, groups4);
+	assert.deepEqual([...fold2.expanded].sort(), ["1", "6", "8"], "新的一轮出现 → 自动展开它，之前的不动");
+	assert.equal(fold2.lastFirst, "8");
+	assert.deepEqual([...fold.expanded].sort(), ["1", "6"], "入参不改");
+	// 归档区的轮次与当前视图的轮次共用一份状态：各自的「全部收起」互不影响
+	const arch = [{ type: "run", firstId: 50, entries: [] }, { type: "epoch", entry: { id: 60 }, firstId: 60, entries: [] }, { type: "run", firstId: 61, entries: [] }];
+	fold = I.foldRuns(fold, arch, true);
+	assert.deepEqual([...fold.expanded].sort(), ["1", "50", "6", "61"], "epoch 不算轮次");
+	assert.equal(tog(fold, arch).open, 2);
+	assert.equal(tog(fold, arch).label, "全部收起");
+	fold = I.foldRuns(fold, tg.groups, false);
+	assert.deepEqual([...fold.expanded].sort(), ["50", "61"], "收起当前视图的轮次不动归档区");
+	assert.deepEqual([tog(fold, arch).total, tog(fold, arch).open, tog(fold, arch).label], [2, 2, "全部收起"], "归档区按自己的轮次算");
+});
+
+test("dev.mjs 的 check 脚本（在 Obsidian 里执行的模板）代入占位符后语法合法：模板里的反引号 / 括号错误在这里就能发现，不用跑一遍真实 Obsidian", () => {
+	const src = readFileSync(path.join(DIR, "dev.mjs"), "utf8");
+	const between = (startMark, endMark) => {
+		const s = src.indexOf(startMark);
+		assert.ok(s >= 0, "找不到 " + startMark);
+		const e = src.indexOf(endMark, s + startMark.length);
+		assert.ok(e > s, "找不到 " + endMark);
+		return src.slice(s + startMark.length, e);
+	};
+	const checks = between("const CHECKS = `", "})()`;") + "})()";
+	const body = between("const result = await c.evaluate(`", "})()`);") + "})()"; // between 不含结束标记：闭合的 IIFE 补回来
+	const code = new Function("base", "PROXY", "REPO", "CHECKS", "return `" + body + "`")("http://127.0.0.1:7699", "http://127.0.0.1:7698", "/repo", checks);
+	assert.doesNotThrow(() => new Function(code)); // 只解析，不执行
+	assert.ok(code.includes("pdh-run") && code.includes("全部展开"), "检查里含轮次折叠的断言");
+});

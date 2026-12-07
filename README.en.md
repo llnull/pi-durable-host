@@ -115,6 +115,11 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
 - **Panel**: transcript tail (60 entries by default, "show earlier"), markdown rendering, tool cards (command / path / status /
   elapsed / time since last output / output tail), streaming answers, pending-approval list (approve & continue / reject).
   Input: Enter sends (queued while busy), Shift+Enter newline, Cmd/Ctrl+Enter steer, "Abort"
+- **Folded rounds**: every round is a card that by default shows a one-line head (no. · time · prompt → answer preview · stats; full
+  text in the tooltip); click to open. The latest round opens by itself (so does each new round; one you closed stays closed), and the panel
+  header has a single expand-all / collapse-all button that reads "collapse all" whenever anything is open and "expand all" only when
+  everything is closed — one click always changes what you see. The archive folds by rounds too, so even a long session reads as one
+  scannable index. Toggling rounds above the viewport never moves what you are reading (same rules as the Web UI's run expand / collapse)
 - **Context commands**: "Pi: ask about current note…" (sends only the relative path + question; the agent reads it itself),
   "Pi: process selection…", "Pi: insert last answer into current note"; "📎 insert current note path" in the input area. Text in the
   panel can be selected and copied directly (Obsidian disables selection app-wide; the panel opts back in)
