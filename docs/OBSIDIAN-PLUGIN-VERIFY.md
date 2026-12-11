@@ -535,6 +535,25 @@ Obsidian 就能发现）：
 ✔ @ 选保管库图片 → 读成附件（预览条），@token 去掉、不插文字 — {"n":1,"text":""} «0.5s»
 ```
 
+## 多会话验证（issue #231，2026-12-11，104 项全过）
+
+- 隔离的实质是「不碰 daemon 的当前会话」，不是只能有一个会话：插件有自己的当前会话指针（沿用 `settings.sessionMode` / `sessionName`），
+  面板头部下拉切换 / 新建；归属靠 host 的 note 约定（`obsidian · <保管库> · <说明>`）认，没有 note 的老会话只认派生名
+- 「按笔记分会话」（默认开）：「就当前笔记提问」「处理选区」发到 `obsidian-<保管库>--<路径 slug>`（首次按需创建，cwd = 保管库，note = 笔记路径），
+  发完面板切过去——之后在面板里追问仍是这个笔记的上下文；换一篇笔记提问就换一个会话；下拉能切回保管库会话
+- 检查脚本第一版红在「就当前笔记提问没落到笔记会话」：脚本直接调 `P.ask(...)` 绕过了真实路径（命令 → 对话框 → `askAbout`），
+  「处理选区」走的是真实对话框路径所以是绿的 → 改为走 `askAbout`。后续的 SSE 退路 / 模型切换 / 归档段要先切回保管库会话再跑
+- 中文文件名的会话名只剩 ASCII（完整路径在 note 里，下拉显示 note）
+
+```
+✔ 就当前笔记提问 → 发到该笔记自己的会话并切过去（note 标明笔记路径，头部显示；daemon 当前会话不动） — {"session":"obsidian-workspace--sanwen.md","noteSession":"obsidian-workspace--sanwen.md","select":"obsidian-workspace--sanwen.md","sub":"daemon http://127.0.0.1:7699 · 本保管库会话 obsidian-workspace--sanwen.md · 笔记 sanwen.md · 模型 gl"} «0.1s»
+✔ 面板会话下拉只列本保管库的会话（保管库会话在前）+「新建会话」 — obsidian-workspace,obsidian-workspace--sanwen.md,__new__ «0.0s»
+✔ 切回保管库会话：设置持久化（sessionMode=vault）、流重连、对话区回到保管库会话、下拉跟随 — {"session":"obsidian-workspace","mode":"vault","conv":61437} «0.3s»
+✔ 新建会话：obsidian-<保管库>-<下一个序号>，note 标明归属，自动切过去 — {"created":"obsidian-workspace-2","session":"obsidian-workspace-2"} «0.1s»
+✔ 处理选区也发到该笔记自己的会话并切过去 — obsidian-workspace--sanwen.md «1.4s»
+✔ 切回保管库会话（后续检查都在它上面） — obsidian-workspace «0.3s»
+```
+
 ## 文档与实际行为一致性
 
 - README（中 / 英）列出的 5 条命令 = `app.commands` 里注册的 5 条（`open` / `bind-session` / `ask-note` / `ask-selection` / `insert-last-answer`，
