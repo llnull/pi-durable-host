@@ -667,3 +667,41 @@ test("图片附件与 @ 文件（issue #232 / #233）：附件规整（类型 / 
 	assert.equal(I.mentionPick({ path: "x.JPG", ext: "jpg" }).mimeType, "image/jpeg");
 	assert.equal(I.mentionPick({ path: "x.md", ext: "md" }).kind, "path");
 });
+
+test("多会话（issue #231）：按笔记分会话名（路径 slug、64 字符内、截断带哈希保唯一）、note 约定与归属过滤、新建会话名", () => {
+	assert.equal(I.noteSessionName("asim-rt", "backends/rvcore-lpu/README.md"), "obsidian-asim-rt--backends-rvcore-lpu-readme.md");
+	assert.equal(I.noteSessionName("asim-rt", "我的 笔记 #1.md"), "obsidian-asim-rt--1.md", "会话名只能 ASCII：中文被折叠掉，完整路径在 note 里（下拉显示 note）");
+	assert.equal(I.noteSessionName("asim-rt", "///"), "obsidian-asim-rt--note", "路径全是分隔符 → note");
+	for (const p of ["a.md", "x".repeat(300) + "/y.md", "中文/" + "很".repeat(100) + ".md", "a/b/c.md"]) assert.match(I.noteSessionName("asim-rt", p), I.SESSION_NAME_RE, p);
+	assert.ok(I.noteSessionName("asim-rt", "x".repeat(300) + "/y.md").length <= 64);
+	const longA = I.noteSessionName("asim-rt", "x".repeat(200) + "/a.md");
+	const longB = I.noteSessionName("asim-rt", "x".repeat(200) + "/b.md");
+	assert.notEqual(longA, longB, "截断后靠路径哈希区分");
+	assert.ok(longA.endsWith("-" + I.hash8("x".repeat(200) + "/a.md")));
+	assert.equal(I.hash8(""), "00001505", "空串 = 初值 5381 = 0x1505");
+	assert.equal(I.slugPath("A/B c.MD"), "a-b-c.md");
+	assert.equal(I.slugPath(""), "note");
+	assert.equal(I.sessionNote("asim-rt", "README.md"), "obsidian · asim-rt · README.md");
+	assert.equal(I.sessionNote("asim-rt", ""), "obsidian · asim-rt");
+	assert.equal(I.sessionNoteDesc("obsidian · asim-rt · README.md"), "README.md");
+	assert.equal(I.sessionNoteDesc("obsidian · asim-rt"), "");
+	assert.equal(I.sessionNoteDesc("root conversation"), null, "不是本插件的 note");
+	assert.equal(I.sessionNoteDesc(""), null);
+	const sessions = [
+		{ name: "default", note: "root conversation" },
+		{ name: "research", note: "" },
+		{ name: "obsidian-workspace", note: "obsidian · workspace" },
+		{ name: "obsidian-workspace--sanwen-md", note: "obsidian · workspace · sanwen.md", createdAt: "2026-12-11T02:00:00Z" },
+		{ name: "obsidian-asim-rt", note: "" }, // 老的保管库会话：没有 note，靠派生名认
+		{ name: "obsidian-asim-rt--readme-md", note: "obsidian · asim-rt · README.md" },
+		{ name: "obsidian-asim-rt-2", note: "obsidian · asim-rt · 自定义" },
+		{ name: "obsidian-asim-rt-x", note: "别的插件建的" }, // 没 note 且不是派生名：不认
+	];
+	assert.deepEqual(I.vaultSessions(sessions, "asim-rt").map((x) => x.name), ["obsidian-asim-rt", "obsidian-asim-rt--readme-md", "obsidian-asim-rt-2"], "保管库会话在前，其余按 note 排；没 note 的只认派生名");
+	assert.deepEqual(I.vaultSessions(sessions, "workspace").map((x) => x.name), ["obsidian-workspace", "obsidian-workspace--sanwen-md"]);
+	assert.deepEqual(I.vaultSessions([], "asim-rt"), []);
+	assert.deepEqual(I.vaultSessions(null, "asim-rt"), []);
+	assert.equal(I.nextSessionName(sessions, "asim-rt"), "obsidian-asim-rt-3", "跳过已用的序号（-2 被「自定义」占了）");
+	assert.equal(I.nextSessionName([], "asim-rt"), "obsidian-asim-rt-2");
+	assert.match(I.nextSessionName([], "我的 保管库"), I.SESSION_NAME_RE);
+});

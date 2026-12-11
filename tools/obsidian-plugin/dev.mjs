@@ -7,10 +7,10 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 98 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               在真实 Obsidian 里跑 104 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
 //                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、agent 改笔记的 diff 与回滚（临时笔记）、归档分页回看（用重置造分隔线）、一键启动（会停掉再用插件拉起开发 daemon）（脚本在 7698 起 SSE 阻断代理）；
 //                                                               轮次折叠穿插在前半段：一体按钮（有展开的就显示「全部收起」）/ 点一次全收起 / 「全部展开」连藏着的轮次一起 / 点头部只动一轮且阅读位置不跳 / 新一轮自动展开、收起的不反弹 / 实时区挂在最新一轮里，归档区同样按轮次折叠
-//                                                               图片输入（粘贴 → 预览条 → 发送 → 图片块渲染）与 @ 文件浏览穿插在后半段
+//                                                               图片输入（粘贴 → 预览条 → 发送 → 图片块渲染）与 @ 文件浏览穿插在后半段；多会话：就笔记提问落到笔记会话并切过去 / 下拉只列本保管库会话 / 切回 / 新建会话，处理选区同样，之后切回保管库会话
 //                                                               （多窗口时加 --window <保管库名>；保管库里挂着大目录且没在 Obsidian 里排除时，写盘会让渲染进程全量重扫卡几分钟——对着仓库自带的 workspace 保管库跑最稳）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
@@ -321,7 +321,7 @@ if (cmd === "install") {
 				await sleep(300);
 				// 先收起最新一轮（状态归插件，面板没开着也生效）：新出现的轮次要自动展开，而用户收起过的旧轮次保持收起
 				[...V.transcript.querySelectorAll(":scope > .pdh-run")].at(-1)?.querySelector(":scope > .pdh-run-head")?.click();
-				await P.ask(I.askAboutNote({ path: note.path, question: "这篇笔记的一级标题是什么？只回复标题文字，不要加 # 号。" }));
+				await P.askAbout(note, I.askAboutNote({ path: note.path, question: "这篇笔记的一级标题是什么？只回复标题文字，不要加 # 号。" })); // 走真实路径（命令 → 对话框 → askAbout：按笔记分会话，issue #231）
 				const usersBefore = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").length;
 				let sawRun = false;
 				const askedAt = Date.now();
@@ -351,6 +351,27 @@ if (cmd === "install") {
 				await P.refreshStatus(); await sleep(150); V.renderTranscript();
 				check("用户收起的最新一轮：刷新之后仍然收起（不反弹）", runs().at(-1).classList.contains("closed") && runs().every((r) => r.classList.contains("closed")), JSON.stringify({ fold: P.fold.lastFirst, last: runs().at(-1).dataset.first }));
 				head(runs().at(-1)).click(); await sleep(80); // 展开回去：后面的检查要用到最新一轮的正文
+			}
+			// 多会话（issue #231）：「就当前笔记提问」默认发到该笔记自己的会话并切过去（note 标明笔记路径；daemon 当前会话不动）；
+			// 面板会话下拉只列本保管库的会话；切回保管库会话；「新建会话」= obsidian-<保管库>-<序号>
+			{
+				const vaultName = app.vault.getName();
+				const noteSession = I.noteSessionName(vaultName, note?.path ?? "x.md");
+				const all = await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json();
+				const mine = I.vaultSessions(all.sessions, vaultName);
+				const options = [...(V.sessionSelect?.options ?? [])].map((o) => o.value);
+				check("就当前笔记提问 → 发到该笔记自己的会话并切过去（note 标明笔记路径，头部显示；daemon 当前会话不动）", Boolean(note) && P.sessionName === noteSession && all.sessions.some((s) => s.name === noteSession && (s.note ?? "") === I.sessionNote(vaultName, note.path)) && all.current === before.current && V.sessionSelect?.value === noteSession && new RegExp("本保管库会话 " + noteSession + " · 笔记 " + note.path.replace(/[.]/g, "\\.")).test(V.sub.textContent), JSON.stringify({ session: P.sessionName, noteSession, select: V.sessionSelect?.value, sub: V.sub.textContent.slice(0, 90) }));
+				check("面板会话下拉只列本保管库的会话（保管库会话在前）+「新建会话」", options.length === mine.length + 1 && options.slice(0, -1).join(",") === mine.map((s) => s.name).join(",") && options[0] === bound.name && options.at(-1) === "__new__" && !options.includes("default") && !options.includes("research"), options.join(","));
+				await P.switchSession(bound.name);
+				for (let i = 0; i < 40 && !(P.view?.entries?.length && P.sessionName === bound.name); i++) await sleep(250);
+				V = await panel();
+				check("切回保管库会话：设置持久化（sessionMode=vault）、流重连、对话区回到保管库会话、下拉跟随", P.sessionName === bound.name && P.settings.sessionMode === "vault" && P.streamKey.includes(bound.name) && P.view?.conversation?.id === all.sessions.find((s) => s.name === bound.name)?.conversationId && V.sessionSelect.value === bound.name, JSON.stringify({ session: P.sessionName, mode: P.settings.sessionMode, conv: P.view?.conversation?.id }));
+				const created = await P.createSession("");
+				const afterNew = (await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json());
+				check("新建会话：obsidian-<保管库>-<下一个序号>，note 标明归属，自动切过去", created === I.nextSessionName(all.sessions, vaultName) && P.sessionName === created && afterNew.sessions.some((s) => s.name === created && s.note === I.sessionNote(vaultName, "自定义")) && afterNew.current === before.current && V.sessionSelect.value === created, JSON.stringify({ created, session: P.sessionName }));
+				await P.switchSession(bound.name);
+				await fetch(${JSON.stringify(base)} + "/api/sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "delete", name: created }) }); // 清掉检查建的会话（只解绑映射）
+				V = await panel();
 			}
 			// 审批：危险命令 → 待批（本会话）→ 面板清单 + 通知 → 批准并继续 → 唤醒 → run 完成
 			const cmd = "rm -rf /tmp/pdh-approve-" + Date.now();
@@ -473,11 +494,16 @@ if (cmd === "install") {
 			try { app.commands.executeCommandById("editor:save-file"); } catch {}
 			await sleep(800);
 			const content = await app.vault.read(tmp);
+			check("处理选区也发到该笔记自己的会话并切过去", Boolean(selNote) && P.sessionName === I.noteSessionName(app.vault.getName(), selNote.path), P.sessionName);
 			check("把最后一条回答插入当前笔记（光标处）", inserted === true && buffer.includes(lastAns.slice(0, 20)) && content.includes(lastAns.slice(0, 20)), JSON.stringify({ buffer: buffer.slice(0, 60), content: content.slice(0, 60) }));
 				leaf2.detach();
 				V = await panel();
 				await app.vault.delete(tmp);
 			check("输入区「插入当前笔记路径」按钮", typeof V.pathBtn?.onclick === "function");
+			await P.switchSession(bound.name); // 后面的 SSE 退路 / 模型切换 / 归档都对着保管库会话
+			for (let i = 0; i < 40 && !(P.view?.entries?.length && P.sessionName === bound.name); i++) await sleep(250);
+			V = await panel();
+			check("切回保管库会话（后续检查都在它上面）", P.sessionName === bound.name && P.streamKey.includes(bound.name), P.sessionName);
 			// SSE 轮询退路：经阻断代理（/api/events → 404，REST 原样转发）重配插件，确认退到轮询并完成一次往返，再恢复
 			P.settings.baseUrl = ${JSON.stringify(PROXY)}; P.reconfigure();
 			await sleep(1500);

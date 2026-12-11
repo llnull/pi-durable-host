@@ -26,7 +26,7 @@ const PLUGIN_ID = "pi-durable-host";
 const VIEW_TYPE = "pi-durable-host-panel";
 const TOKEN_KEY = "pi-durable-host.token"; // localStorage
 const SUPPORTED_PROTO = 2; // 与 lib/server.js 的 SERVER_PROTO 对应
-const DEFAULT_SETTINGS = { baseUrl: "http://127.0.0.1:7600", sessionMode: "vault", sessionName: "", notify: true, daemonRepo: "", daemonCommand: "node host.js serve" };
+const DEFAULT_SETTINGS = { baseUrl: "http://127.0.0.1:7600", sessionMode: "vault", sessionName: "", notify: true, perNoteSessions: true, daemonRepo: "", daemonCommand: "node host.js serve" };
 
 // ---------------------------------------------------------------------------
 // 纯逻辑（全部经 __internals 导出，供 test/obsidian-plugin.test.js）
@@ -58,6 +58,53 @@ function sessionNameFor(vaultName, settings) {
 	return slugForVault(vaultName);
 }
 
+// ---------------------------------------------------------------------------
+// 多会话（issue #231）：一个保管库可以有多个会话——保管库会话（派生名）、按笔记分的会话（「就当前笔记提问 / 处理选区」各归各的上下文）、
+// 用户新建的会话。插件有自己的「当前会话」指针（settings.sessionMode / sessionName），仍然不读也不改 daemon 的当前会话。
+// 归属靠 host 的 note 约定（obsidian · <保管库> · <说明>）认；没有 note 的老会话只认派生名
+// ---------------------------------------------------------------------------
+
+/** 路径 → slug：小写、非 [a-z0-9_.-] 折叠成 -，/ 也变 -；全空用 note。 */
+function slugPath(path) {
+	return String(path ?? "").normalize("NFKC").toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").replace(/-{2,}/g, "-") || "note";
+}
+/** 8 位十六进制哈希（djb2 xor）：截断的长路径靠它保唯一。 */
+function hash8(str) {
+	let h = 5381;
+	for (const ch of String(str ?? "")) h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
+	return h.toString(16).padStart(8, "0");
+}
+/** 按笔记分会话的名字：obsidian-<保管库>--<路径 slug>；超 64 字符时保管库部分截到 40、路径部分截到 16，再带 8 位路径哈希。 */
+function noteSessionName(vaultName, path) {
+	const base = slugForVault(vaultName);
+	const tail = slugPath(path);
+	const name = base + "--" + tail;
+	return name.length <= 64 ? name : (base.slice(0, 40) + "--" + tail.slice(0, 16) + "-" + hash8(path)).slice(0, 64);
+}
+/** 会话说明（host 的 note）：obsidian · <保管库> · <说明>。 */
+function sessionNote(vaultName, desc) {
+	return "obsidian · " + vaultName + (desc ? " · " + desc : "");
+}
+/** 从 note 里取说明（不是本插件的 note → null）。 */
+function sessionNoteDesc(note) {
+	const m = /^obsidian · [^·]+(?: · (.*))?$/.exec(String(note ?? ""));
+	return m ? (m[1] ?? "") : null;
+}
+/** 本保管库的会话：note 以「obsidian · <保管库>」开头的，加上名字就是派生名的那个（老会话没有 note）；没 note 的只认派生名。保管库会话排最前。 */
+function vaultSessions(sessions, vaultName) {
+	const derived = slugForVault(vaultName);
+	const prefix = sessionNote(vaultName, "");
+	return (sessions ?? [])
+		.filter((x) => x && typeof x.name === "string" && (x.name === derived || String(x.note ?? "").startsWith(prefix)))
+		.sort((a, b) => (a.name === derived ? -1 : b.name === derived ? 1 : String(a.note ?? a.name).localeCompare(String(b.note ?? b.name))));
+}
+/** 新建会话的默认名：obsidian-<保管库>-<下一个没用过的序号>。 */
+function nextSessionName(sessions, vaultName) {
+	const base = slugForVault(vaultName);
+	const taken = new Set((sessions ?? []).map((x) => x?.name));
+	for (let n = 2; ; n++) if (!taken.has(base + "-" + n)) return base + "-" + n;
+}
+/** 插件此刻该用的会话（纯函数）：设置里选了自定义且名字合法 → 它；否则按保管库派生。 */
 /**
  * 保管库↔会话绑定的步骤（纯函数）。插件与 Web UI 并行隔离：全程不读也不改 daemon 的「当前会话」——
  *   不存在 → 创建（switch:false）+ 设 cwd；存在但 cwd 未知 → 按会话读 cwd、再按需设置；cwd 已知且不一致 → 设置。
@@ -1121,6 +1168,9 @@ class PiView extends PiViewBase {
 		head.createSpan({ cls: "pdh-title", text: "Pi Durable Host" });
 		this.badge = head.createSpan({ cls: "pdh-badge" });
 		// 轮次折叠的总结入口（每轮头部也能单独点）：有展开的 →「全部收起」，全收着 →「全部展开」（见 foldToggleState）
+		// 会话下拉（issue #231）：只列本保管库的会话（保管库会话 / 按笔记分的 / 新建的），切换不改 daemon 的当前会话
+		this.sessionSelect = head.createEl("select", { cls: "dropdown pdh-session-select", attr: { title: "切换本保管库的会话（不改变 Web UI 的当前会话）" } });
+		this.sessionSelect.onchange = () => void this.onSessionSelect();
 		this.runToggle = head.createEl("button", { cls: "pdh-btn pdh-run-toggle", text: "全部展开", attr: { type: "button" } });
 		this.runToggle.onclick = () => this.p.setRunsOpen(foldToggleState(this.p.fold, this.visibleRuns()).collapse ? false : true); // 动作按全部轮次
 		this.sub = head.createDiv({ cls: "pdh-sub" });
@@ -1141,8 +1191,10 @@ class PiView extends PiViewBase {
 		const waiting = Boolean(conn?.waiting);
 		this.badge.textContent = !conn?.ok ? "未连接" : p.handshake ? "协议不匹配" : waiting ? "等待审批" : busy ? "运行中" : conn?.exists ? "空闲" : "未绑定";
 		this.badge.className = "pdh-badge " + (!conn?.ok || p.handshake || !conn?.exists ? "off" : waiting || busy ? "busy" : "ok");
+		this.paintSessions();
 		this.sub.empty();
-		this.sub.appendText(`daemon ${p.baseUrl} · 本保管库会话 ${p.sessionName}`);
+		const cur = (p.sessions ?? []).find((x) => x.name === p.sessionName);
+		this.sub.appendText(`daemon ${p.baseUrl} · 本保管库会话 ${p.sessionName}${cur && sessionNoteDesc(cur.note) ? ` · 笔记 ${sessionNoteDesc(cur.note)}` : ""}`); // 按笔记分会话时标明是哪篇（issue #231）
 		const agent = p.view?.docs?.["pi.agent"];
 		if (agent?.model) this.sub.appendText(` · 模型 ${agentModelLabel(agent)}`);
 		if (conn?.ok && conn.exists && p.streamState !== "open" && p.streamState !== "poll-ok") {
@@ -1418,6 +1470,34 @@ class PiView extends PiViewBase {
 		this.reconcile(t, desired);
 		if (stick) t.scrollTop = t.scrollHeight;
 		else if (anchor) this.restoreAnchor(t, anchor);
+	}
+	/** 会话下拉：列表变了（新会话 / 切换）才重建选项；当前会话选中。最后一项「＋ 新建会话…」。 */
+	paintSessions() {
+		const sel = this.sessionSelect;
+		if (!sel) return;
+		const p = this.p;
+		const vault = p.app.vault.getName();
+		const list = vaultSessions(p.sessions ?? [], vault);
+		const sig = list.map((x) => x.name + "|" + (x.note ?? "")).join("\n") + "\n=" + p.sessionName;
+		if (sig === this.sessionSig) return;
+		this.sessionSig = sig;
+		sel.empty();
+		for (const x of list) {
+			const o = sel.createEl("option", { value: x.name, text: x.name === slugForVault(vault) ? "保管库会话" : sessionNoteDesc(x.note) || x.name });
+			o.title = x.name;
+			if (x.name === p.sessionName) o.selected = true;
+		}
+		sel.createEl("option", { value: "__new__", text: "＋ 新建会话…" });
+	}
+	onSessionSelect() {
+		const v = this.sessionSelect?.value;
+		const p = this.p;
+		if (v === "__new__") {
+			this.sessionSelect.value = p.sessionName;
+			new PromptModal(this.app, { title: "新建会话", placeholder: "会话说明（可留空）…", submitText: "创建并切换", onSubmit: (desc) => p.createSession(desc).then(() => p.repaint()) }).open();
+			return;
+		}
+		if (v && v !== p.sessionName) void p.switchSession(v).then(() => p.repaint());
 	}
 	/** 头部「全部展开 / 全部收起」：文字按尾部窗口里看得见的轮次算（lastGroups），动作按活跃段的全部轮次算——点了必有可见变化。 */
 	paintRunToggle(visible) {
@@ -1932,6 +2012,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.catalog = null; // 模型目录（GET /api/models，refreshStatus 时刷新）
 		this.archive = null; // 归档区（issue #199）：{ conv, before, entries, hasMore, loading }
 		this.fold = newFold(); // 轮次折叠：展开的轮次 / 最近自动展开的那一轮（面板关了再开还在；换会话重置）
+		this.sessions = []; // daemon 的会话列表（refreshStatus 刷新；面板会话下拉用，issue #231）
 		this.attachments = []; // 待发的图片附件（issue #233）：{ mimeType, data, name }，归插件（面板关了再开还在）
 		this.customCommands = []; // pi prompts（GET /api/commands），打开面板时刷新
 		this.handshake = null;
@@ -2124,6 +2205,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		const name = this.sessionName;
 		try {
 			const info = classifyConnection(await this.api.get("/api/sessions"));
+			this.sessions = info.ok ? info.sessions : []; // 面板会话下拉（issue #231）
 			if (!info.ok) {
 				this.conn = info;
 				this.setStatus({ connected: false });
@@ -2339,15 +2421,42 @@ class PiDurableHostPlugin extends PiPluginBase {
 		new PromptModal(this.app, {
 			title: `就「${file.path}」提问`,
 			placeholder: "问题…（只发路径 + 问题，agent 自己读笔记）",
-			onSubmit: (question) => this.ask(askAboutNote({ path: file.path, question })).then(() => this.openPanel()),
+			onSubmit: (question) => this.askAbout(file, askAboutNote({ path: file.path, question })),
 		}).open();
 	}
 	promptSelection(file, selection) {
 		new PromptModal(this.app, {
 			title: `处理「${file.path}」的选区`,
 			placeholder: "要求…（选区文本会一起发）",
-			onSubmit: (request) => this.ask(askAboutSelection({ path: file.path, selection, request })).then(() => this.openPanel()),
+			onSubmit: (request) => this.askAbout(file, askAboutSelection({ path: file.path, selection, request })),
 		}).open();
+	}
+	/**
+	 * 就笔记提问（issue #231）：默认发到该笔记自己的会话（首次按需创建，note 标明笔记路径），发完把插件的当前会话切过去——
+	 * 之后在面板里继续追问仍是这个笔记的上下文；换一篇笔记提问就换一个会话。设置里关掉「按笔记分会话」则都用当前会话。
+	 */
+	async askAbout(file, content) {
+		const vault = this.app.vault.getName();
+		const target = this.settings.perNoteSessions === false ? this.sessionName : noteSessionName(vault, file.path);
+		if (target !== this.sessionName) await this.switchSession(target, { note: sessionNote(vault, file.path) });
+		await this.ask(content);
+		await this.openPanel();
+	}
+	/** 切换插件的当前会话：不存在就先建（note 标明归属）；设置持久化，流 / 视图 / 待批 / 状态栏随之切换。daemon 的当前会话不动。 */
+	async switchSession(name, { note } = {}) {
+		const vault = this.app.vault.getName();
+		if (!(this.sessions ?? []).some((x) => x.name === name)) await this.bindSession(name, note ?? sessionNote(vault, name));
+		const derived = name === slugForVault(vault);
+		this.settings.sessionMode = derived ? "vault" : "custom";
+		this.settings.sessionName = derived ? "" : name;
+		await this.saveSettings();
+		this.reconfigure();
+		await this.refreshStatus();
+		return name;
+	}
+	/** 新建会话（说明可省略；名字 = obsidian-<保管库>-<下一个序号>），切过去。 */
+	async createSession(desc = "") {
+		return this.switchSession(nextSessionName(this.sessions, this.app.vault.getName()), { note: sessionNote(this.app.vault.getName(), desc || "自定义") });
 	}
 	/** 最后一条最终回答：流在就有最新的视图；面板没开过则按会话读一次。 */
 	async getLastAnswer() {
@@ -2542,15 +2651,18 @@ class PiDurableHostPlugin extends PiPluginBase {
 	 * 全程不改变 daemon 的「当前会话」——插件与 Web UI 并行隔离（issue #185 / #187）。
 	 */
 	async bindVaultSession() {
+		return this.bindSession(this.sessionName);
+	}
+	/** 绑定指定会话（issue #231）：不存在则创建——不切换 daemon 的当前会话，note 标明归属；cwd 与保管库不一致则按会话设置。 */
+	async bindSession(name, note = "") {
 		const vaultPath = this.app.vault.adapter.basePath;
-		const name = this.sessionName;
 		const info = classifyConnection(await this.api.get("/api/sessions"));
 		if (!info.ok) throw new ApiError(info.detail ?? "daemon 不可达", 0);
 		const exists = info.sessions.some((s) => s.name === name);
 		const readCwd = async () => (await this.api.get(sessionStateUrl(name)).catch(() => null))?.docs?.["pi.agent"]?.cwd;
 		let cwd = exists ? await readCwd() : undefined;
 		for (const step of bindSteps({ exists, cwd, vaultPath, name })) {
-			if (step.op === "create") await this.api.post("/api/sessions", { action: "new", name, switch: false });
+			if (step.op === "create") await this.api.post("/api/sessions", { action: "new", name, switch: false, ...(note ? { note } : {}) });
 			else if (step.op === "readCwd") cwd = await readCwd();
 			else if (step.op === "setCwd" || step.op === "setCwdIfChanged") {
 				if (step.op === "setCwd" || cwd !== step.cwd) await this.api.post("/api/config", { session: name, cwd: step.cwd });
@@ -2599,6 +2711,12 @@ class PiSettingTab extends PiSettingTabBase {
 				}),
 			);
 		}
+		new (obsidian.Setting)(containerEl).setName("按笔记分会话").setDesc("「就当前笔记提问」「处理选区」发到该笔记自己的会话（首次自动创建，cwd = 保管库，note 标明笔记路径），发完面板切到这个会话；关掉则都用当前会话。面板头部的下拉也能切换 / 新建").addToggle((toggle) =>
+			toggle.setValue(this.plugin.settings.perNoteSessions !== false).onChange(async (v) => {
+				this.plugin.settings.perNoteSessions = v;
+				await this.plugin.saveSettings();
+			}),
+		);
 		// 模型（issue #196）：只改本保管库会话；目录来自 daemon（复用本机 pi 配置）
 		containerEl.createEl("h3", { text: "模型（本保管库会话）" });
 		if (!this.plugin.conn?.exists) {
@@ -2743,6 +2861,13 @@ module.exports.__internals = {
 	modelAcceptsImages,
 	substringMatch,
 	vaultFileModel,
+	hash8,
+	nextSessionName,
+	noteSessionName,
+	sessionNote,
+	sessionNoteDesc,
+	slugPath,
+	vaultSessions,
 	stripMd,
 	tailGroups,
 	toggleRunFold,

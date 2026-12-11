@@ -108,8 +108,9 @@ Connects a vault to the local host daemon: ask from inside Obsidian, watch the a
 approve dangerous commands, insert answers back into notes. The plugin has **no agent logic, touches no database, copies no model
 config** — durable sessions, tools, the approval gate, checkups and observability all come from the host.
 
-- **Parallel to, and isolated from, the Web UI**: one vault ↔ one host session (default `obsidian-<vault>`, `cwd` = vault path).
-  The plugin only ever uses that session and **never reads or changes the daemon's "current session"**: switching sessions in the
+- **Parallel to, and isolated from, the Web UI**: one vault ↔ a set of host sessions — the vault session (default `obsidian-<vault>`,
+  `cwd` = vault path), per-note sessions and user-created ones; the plugin keeps its own "current session" pointer (dropdown in the panel
+  header to switch / create). The plugin only ever uses these sessions and **never reads or changes the daemon's "current session"**: switching sessions in the
   Web UI does not affect the plugin, and asking / binding in the plugin does not move the Web UI. Neither side links to the other;
   they share only the daemon itself (storage, model config, approval gate). Run state and checkups belong to each session
 - **Panel**: transcript tail (60 entries by default, "show earlier"), markdown rendering, tool cards (command / path / status /
@@ -118,6 +119,9 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
 - **`@` file picker and image input**: type `@` to fuzzy-pick a file / folder (inserted as a backticked relative path for the agent to `read`; picking an
   image attaches it). Images also go in via the 🖼 button, paste or drag-drop (≤8 per message, ≤10MB each, png / jpeg / gif / webp); a preview strip rides
   along with the prompt, the host rescales / transcodes / drops them for the session model before storing, and image blocks in the transcript open enlarged
+- **Multiple sessions, isolated per file task**: with "session per note" on (default), "ask about current note" / "process selection"
+  go to that note's own session (created on first use, `note` carries the path) and the panel switches to it, so follow-ups stay in that
+  note's context; the header dropdown switches back and forth and creates new sessions
 - **Folded rounds**: every round is a card that by default shows a one-line head (no. · time · prompt → answer preview · stats; full
   text in the tooltip); click to open. The latest round opens by itself (so does each new round; one you closed stays closed), and the panel
   header has a single expand-all / collapse-all button that reads "collapse all" whenever anything is open and "expand all" only when
