@@ -503,6 +503,38 @@ Obsidian 就能发现）：
 ✔ 顶部补归档内容时保持阅读位置（用户不在底部） — {"top0":683,"top1":1369.5,"grew":686} «0.0s»
 ```
 
+## `@` 文件浏览与图片输入验证（issue #232 / #233，2026-12-11，98 项全过）
+
+- `@`：输入 `@`（行首或空白后）弹候选——当前保管库的文件 / 文件夹，Obsidian 的 `prepareQuery` / `fuzzySearch` 按路径模糊匹配（文件夹名也能打），
+  没有 fuzzySearch 时退回子串；空 token 按最近修改排；最多 20 条；↑↓ 选、Enter / Tab 插入、Esc 关，与 `/` 命令面板同一套交互。
+  选中文件 / 文件夹插入反引号相对路径（agent 自己 `read` / 列目录），选中图片则读成附件、`@token` 去掉
+- 图片：🖼 按钮（隐藏的 `<input type=file>`）、粘贴剪贴板图片、拖拽到输入区（拦下 Obsidian 自己的打开文件）、`@` 选保管库图片；
+  入列前按 host 的限制拦下并说明（≤8 张、单图 base64 ≤10MB、png / jpeg / gif / webp）；预览条 = 缩略图 + 大小 + 删除，
+  当前模型不支持图片输入时直说（目录 `input` 含 image 才算支持，目录没取到不拦）；随 `POST /api/ask { images }` 发送，响应的
+  `imageNotes`（缩放 / 转码 / 剔除说明）以通知显示；对话里用户消息的 image 块经 `/api/entry-image?id=&block=` 渲染，点击放大
+- 单测抓到两个真 bug：`@` 的起点取成了前面空白的位置（`m.index + m[1].length` 才是 `@`）；`/` 命令面板改造成通用候选时漏了过滤
+  （`/pdh` 列出全部命令）——真实 Obsidian 检查也当场红
+- 检查脚本的三处加固（都是小保管库暴露的假设）：残缺轮次（没有用户条目）的头部只有序号没有时间；重置后归档区就是刚才的活跃段，
+  带着展开状态进去——加载前先把活跃段全收起；阅读位置锚点在「视口上方没有轮次 / 第一个完整可见区块不是轮次」时明确跳过或退回跨过视口顶的区块
+- **环境事故（真实记录）**：对着 asim-rt 保管库跑检查，渲染进程两次卡死（CPU 99%，CDP `Debugger.pause` 显示在 Obsidian 自己的 `readdir` 里）：
+  该保管库根下挂着 `.deps/qemu-src`、`build/` 这类几十万文件的目录且没在 Obsidian「排除文件」里，检查脚本的保存 / 临时文件写盘触发全量重扫，
+  一卡就是几分钟，页内脚本 12 分钟截止被耗尽、后面的等待循环直接退出、归档段拿到 null 崩掉。不是插件的问题；改对着仓库自带的 `workspace`
+  保管库跑（`--window workspace`），4 分钟 98/98。asim-rt 要在 Obsidian 设置里把这些目录排除掉。另：开发 daemon 的数据目录被换成了空快照
+  （`session.sqlite` 只剩 4096 字节），`node scripts/dev-daemon.mjs start --fresh` 从线上库重拍（93MB）；一个 4 天前由插件一键启动拉起的
+  孤儿 daemon 占着 7699（发现文件早被后续 stop 删了，脚本看不见），一键启动报 EADDRINUSE——杀掉后正常
+
+```
+✔ 粘贴图片 → 预览条（缩略图 + 大小 + 删除按钮） — {"n":1,"hidden":false,"warn":""} «1.4s»
+✔ 不支持的图片类型在入列时就拦下并提示（不让 daemon 拒） — attachments=1 «0.0s»
+✔ 随提问发送：附件清空、用户条目带 image 块、面板经 /api/entry-image 渲染出图片（8×8 能加载） — {"entry":66782,"blocks":["text","image"],"src":"http://127.0.0.1:7699/api/entry-image?id=66782&block=1","imgOk":true} «7.5s»
+✔ 输入区有「🖼 图片」按钮与隐藏的文件选择框 — «0.0s»
+✔ 输入 @ 弹出文件候选（最多 20 条，文件夹以 / 结尾） — ["rvv-necessity-in-rv64-cop-lpu.html","未命名.base","setup.sh","models.json","llm-logits-report.html","lpu-toolchain.md"] «0.4s»
+✔ @ 后按 token 过滤：目标笔记在候选里 — ["sanwen.md"] «0.4s»
+✔ Enter 插入反引号相对路径（agent 自己 read），候选关闭 — "`sanwen.md` " «0.0s»
+✔ @ 没有匹配时给出提示 — «0.4s»
+✔ @ 选保管库图片 → 读成附件（预览条），@token 去掉、不插文字 — {"n":1,"text":""} «0.5s»
+```
+
 ## 文档与实际行为一致性
 
 - README（中 / 英）列出的 5 条命令 = `app.commands` 里注册的 5 条（`open` / `bind-session` / `ask-note` / `ask-selection` / `insert-last-answer`，
