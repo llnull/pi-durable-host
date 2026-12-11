@@ -124,3 +124,18 @@
 /* Obsidian 全局 user-select: none，只给它自己的内容区开 text——面板里的对话、待批、说明、命令面板要能选中拷贝 */
 .pdh .pdh-transcript, .pdh .pdh-transcript *, .pdh .pdh-approvals, .pdh .pdh-approvals *, .pdh .pdh-bind, .pdh .pdh-sub, .pdh .pdh-archive, .pdh .pdh-archive *, .pdh .pdh-palette, .pdh .pdh-palette * { user-select: text; -webkit-user-select: text; }
 .pdh button, .pdh .pdh-run-head *, .pdh .pdh-approval-btns * { user-select: none; -webkit-user-select: none; }
+
+/* 图片附件预览条 / 对话区图片（issue #233）；@ 文件候选复用命令面板的样式（issue #232） */
+.pdh-attach-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.pdh-attach-strip[hidden] { display: none; }
+.pdh-att { position: relative; display: inline-flex; flex-direction: column; align-items: center; gap: 1px; }
+.pdh-att img { width: 56px; height: 56px; object-fit: cover; border-radius: var(--radius-s); border: 1px solid var(--background-modifier-border); display: block; }
+.pdh-att-size { font-size: var(--font-ui-smaller); color: var(--text-faint); }
+.pdh-att .pdh-att-x { position: absolute; top: -6px; right: -8px; width: 18px; height: 18px; padding: 0; border-radius: 50%; line-height: 1; font-size: var(--font-ui-smaller); background: var(--background-modifier-error-hover); color: var(--text-normal); border: 0; }
+.pdh-att-warn { color: var(--text-warning); font-size: var(--font-ui-smaller); align-self: center; }
+.pdh .msg.user .bubble .pdh-img { display: block; max-width: 100%; max-height: 240px; border-radius: var(--radius-s); margin-top: 4px; cursor: zoom-in; }
+.pdh .pdh-file-input { display: none; }
+.pdh-input-box.drag .pdh-input { border-color: var(--interactive-accent); }
+.pdh-lightbox { cursor: zoom-out; }
+.pdh-lightbox img { max-width: 90vw; max-height: 85vh; display: block; border-radius: var(--radius-m); }
+.pdh-palette-name img { vertical-align: middle; margin-right: 4px; }

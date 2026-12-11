@@ -396,6 +396,102 @@ function autoExpandLastRun(fold, groups) {
 	return { expanded, lastFirst: key, rev: (fold?.rev ?? 0) + 1 };
 }
 
+// ---------------------------------------------------------------------------
+// 图片附件（issue #233）：粘贴 / 拖拽 / 选文件 / @ 选保管库图片 → 预览条 → 随 /api/ask 发送。限制与 host 的 askImages 一致
+//（≤8 张、单图 base64 ≤10MB、png / jpeg / gif / webp），超限在入列时就拦下并说明，不让请求被 daemon 拒；入库前 host 还会按
+// 会话当前模型缩放 / 转码 / 剔除（pi-durable images/fit），说明随响应 imageNotes 回来
+// ---------------------------------------------------------------------------
+const IMAGE_MIME_OK = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const IMAGE_EXT_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+const IMAGE_MAX_COUNT = 8;
+const IMAGE_MAX_B64 = 10 * 1024 * 1024;
+
+/** 一个待发附件能否入列（count = 已有的数量）：{ ok } 或 { ok: false, reason }。 */
+function imageAttachmentCheck({ mimeType, data, count = 0 }) {
+	const mime = String(mimeType ?? "");
+	if (!IMAGE_MIME_OK.has(mime)) return { ok: false, reason: `不支持的图片类型：${mime || "（缺失）"}（仅 png / jpeg / gif / webp）` };
+	const b64 = String(data ?? "");
+	if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return { ok: false, reason: "图片数据不是合法 base64" };
+	if (b64.length > IMAGE_MAX_B64) return { ok: false, reason: "单图超过 10MB" };
+	if (count >= IMAGE_MAX_COUNT) return { ok: false, reason: `单条最多 ${IMAGE_MAX_COUNT} 张图片` };
+	return { ok: true };
+}
+/** 字节 → base64（不带 data: 前缀；分块拼接，避免 fromCharCode.apply 爆栈）。 */
+function bytesToBase64(bytes) {
+	let bin = "";
+	for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+	return btoa(bin);
+}
+/** 附件预览的大小标注：base64 长度 → KB / MB。 */
+function fmtImageSize(b64Length) {
+	const bytes = Math.round((Number(b64Length) || 0) * 0.75);
+	return bytes >= 1024 * 1024 ? (bytes / 1024 / 1024).toFixed(1) + "MB" : Math.max(1, Math.round(bytes / 1024)) + "KB";
+}
+/** 附件 → /api/ask 的 images 字段（host：{ mimeType, data, filename? }）。 */
+function askImages(attachments) {
+	return (attachments ?? []).map((a) => ({ mimeType: a.mimeType, data: a.data, ...(a.name ? { filename: a.name } : {}) }));
+}
+/** 当前会话的模型是否接受图片输入：目录里该模型的 input 含 image；目录里没有它（被删 / 还没取到）不拦。 */
+function modelAcceptsImages(catalog, agent) {
+	const o = currentModelOption(catalog, agent);
+	return o ? o.input.includes("image") : true;
+}
+/** 对话里图片块的地址：帧瘦身后只有 mimeType / bytes，原图走 /api/entry-image（entry 不可变，immutable 长缓存）；token 走查询参数。 */
+function entryImageUrl(baseUrl, token, entryId, block) {
+	const q = ["id=" + encodeURIComponent(String(entryId)), "block=" + Number(block)];
+	if (token) q.push("token=" + encodeURIComponent(token));
+	return `${baseUrl}/api/entry-image?${q.join("&")}`;
+}
+
+// ---------------------------------------------------------------------------
+// @ 文件浏览（issue #232）：输入 @（行首或空白后）弹候选，模糊匹配当前保管库的文件 / 文件夹；选中插入反引号相对路径
+//（agent 自己 read / 列目录），图片则作为附件。交互与 / 命令面板同一套（↑↓ 选、Enter / Tab 插入、Esc 关）
+// ---------------------------------------------------------------------------
+
+/** 光标处的 @ 前缀：光标所在行、行首到光标是「空白或行首 + @ + 不含空白的 token」→ { start, end, token }；否则 null。 */
+function mentionPrefix(text, caret) {
+	const t = String(text ?? "");
+	const c = Math.max(0, Math.min(Number(caret) || 0, t.length));
+	const lineStart = t.lastIndexOf("\n", c - 1) + 1;
+	const m = /(^|\s)@([^\s@]*)$/.exec(t.slice(lineStart, c));
+	return m ? { start: lineStart + m.index + m[1].length, end: c, token: m[2] } : null; // start = @ 所在位置
+}
+/** 默认匹配器（测试 / 没有 Obsidian fuzzySearch 时）：名字子串 > 路径子串；都不含 → null。 */
+function substringMatch(q, name, path) {
+	const n = String(name ?? "").toLowerCase();
+	const p = String(path ?? "").toLowerCase();
+	if (n.includes(q)) return { score: 2 };
+	return p.includes(q) ? { score: 1 } : null;
+}
+/** 保管库文件 → 候选的统一形状：{ path, name, mtime, isFolder, ext }；跳过 .obsidian / .trash 等隐藏目录。 */
+function vaultFileModel(f) {
+	const path = String(f?.path ?? "");
+	if (!path || path.split("/").some((seg) => seg.startsWith("."))) return null;
+	const isFolder = !String(f?.extension ?? "");
+	return { path, name: String(f?.name ?? path), mtime: Number(f?.stat?.mtime ?? 0), isFolder, ext: isFolder ? "" : String(f.extension).toLowerCase() };
+}
+/** 候选：按 token 模糊匹配（matcher 注入），空 token 按最近修改排；最多 20 条。文件夹排同分文件之后（文件更常被引用）。 */
+function fileCandidates(token, files, match = substringMatch, limit = 20) {
+	const q = String(token ?? "").toLowerCase();
+	const scored = [];
+	for (const f of files ?? []) {
+		if (!f?.path) continue;
+		const r = q ? match(q, f.name, f.path) : { score: 0 };
+		if (!r) continue;
+		scored.push({ f, score: Number(r.score) || 0 });
+	}
+	const byMtime = (a, b) => (b.f.mtime ?? 0) - (a.f.mtime ?? 0);
+	const byScore = (a, b) => b.score - a.score || Number(a.f.isFolder) - Number(b.f.isFolder) || a.f.path.localeCompare(b.f.path);
+	return scored.sort(q ? byScore : byMtime).slice(0, limit).map((x) => x.f);
+}
+/** 选中候选：文件 / 文件夹 → 反引号相对路径；图片 → 附件（path 给预览条命名）。 */
+function mentionPick(f) {
+	const path = String(f?.path ?? "");
+	const mime = IMAGE_EXT_MIME[f?.ext];
+	if (f && !f.isFolder && mime) return { kind: "image", path, mimeType: mime };
+	return { kind: "path", insert: `\`${path}${f?.isFolder ? "/" : ""}\`` };
+}
+
 function esc(s) {
 	return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -470,9 +566,9 @@ function keyDecision({ key, shiftKey, metaOrCtrl }) {
 	if (shiftKey) return "newline";
 	return metaOrCtrl ? "steer" : "send";
 }
-/** /api/ask 的请求体：不忙时转向等同普通发送。 */
-function askBody({ content, decision, busy, session }) {
-	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp" };
+/** /api/ask 的请求体：不忙时转向等同普通发送；images = 附件（host 入库前按模型整理）。 */
+function askBody({ content, decision, busy, session, images }) {
+	return { session, content, whenBusy: decision === "steer" && busy ? "steer" : "followUp", ...(images?.length ? { images } : {}) };
 }
 // ---------------------------------------------------------------------------
 // daemon 未运行时一键启动（issue #204）：在仓库路径下经登录 shell 执行启动命令（GUI 启动的 Obsidian PATH 往往很短，
@@ -701,7 +797,7 @@ function modelCatalogFrom(payload) {
 		.map((p) => ({ id: String(p.id), name: String(p.name ?? p.id), models: p.models.filter((m) => m && m.id) }));
 	return providers.length ? { providers, default: payload.default ?? null, source: payload.source ?? "" } : null;
 }
-/** 目录 → 扁平选项：value = "provider/modelId"。 */
+/** 目录 → 扁平选项：value = "provider/modelId"。input = 模型接受的输入模态（图片输入是否可用）。 */
 function modelOptions(catalog) {
 	const out = [];
 	for (const p of catalog?.providers ?? []) {
@@ -712,6 +808,7 @@ function modelOptions(catalog) {
 				value: `${p.id}/${m.id}`,
 				label: `${p.name} / ${m.name ?? m.id}`,
 				thinkingLevels: Array.isArray(m.thinkingLevels) ? m.thinkingLevels.filter((x) => typeof x === "string") : [],
+				input: Array.isArray(m.input) ? m.input.map(String) : ["text"],
 				reasoning: Boolean(m.reasoning),
 				contextWindow: m.contextWindow ?? null,
 			});
@@ -968,6 +1065,20 @@ class ConfirmModal extends (obsidian ? obsidian.Modal : class {}) {
 	}
 }
 
+/** 看大图（issue #233）：点图片 / 空白处关闭。 */
+class ImageModal extends (obsidian ? obsidian.Modal : class {}) {
+	constructor(app, src) {
+		super(app);
+		this.src = src;
+	}
+	onOpen() {
+		this.contentEl.addClass("pdh-lightbox");
+		const img = this.contentEl.createEl("img", { attr: { src: this.src, alt: "图片" } });
+		this.modalEl.onclick = () => this.close();
+		img.onclick = (ev) => { ev.stopPropagation(); this.close(); };
+	}
+}
+
 /** 面板：连接与绑定 + 待批清单 + 对话尾部（SSE 驱动）+ 输入区。只看本保管库会话，与 Web UI 并行隔离。状态归插件（PiDurableHostPlugin），这里只负责画。 */
 class PiView extends PiViewBase {
 	constructor(leaf, plugin) {
@@ -1064,10 +1175,16 @@ class PiView extends PiViewBase {
 		}
 		this.renderApprovals();
 		this.updateInput(busy);
+		this.renderAttachments(); // 模型换了（支持图片与否）预览条的提示要跟着变
 		this.schedule();
 	}
 	/** 对话区里的链接点击（委托）：保管库内链接 → openLinkText（Cmd/Ctrl+点击新标签页）；外链 → 系统浏览器；其余带 href 的按外链处理。 */
 	onTranscriptClick(ev) {
+		const img = ev.target?.closest?.("img.pdh-img");
+		if (img) {
+			new (ImageModal)(this.app, img.src).open(); // 点击放大（issue #233）
+			return;
+		}
 		const rollback = ev.target?.closest?.("[data-rollback]");
 		if (rollback) {
 			void this.p.rollbackEdit(rollback.dataset.rollback, rollback.dataset.before ? Number(rollback.dataset.before) : null);
@@ -1409,7 +1526,15 @@ class PiView extends PiViewBase {
 		const kind = e.kind;
 		if (kind === "pi.user") {
 			el.className = "msg user";
-			el.createDiv({ cls: "bubble", text: textBlocks(e.model?.[0]?.content) || "（无文本）" });
+			const bubble = el.createDiv({ cls: "bubble" });
+			const text = textBlocks(e.model?.[0]?.content);
+			if (text) bubble.createSpan({ text });
+			// 图片附件（issue #233）：帧瘦身后无 data → /api/entry-image 懒加载；拿得到原始 base64（自包含场景）直接 data URL
+			asBlocks(e.model?.[0]?.content).forEach((b, idx) => {
+				if (b.type !== "image") return;
+				bubble.createEl("img", { cls: "pdh-img", attr: { src: b.data ? `data:${b.mimeType};base64,${b.data}` : entryImageUrl(this.p.baseUrl, this.p.getToken(), e.id, idx), alt: "图片", loading: "lazy", title: b.bytes ? fmtImageSize(Math.round(Number(b.bytes) / 0.75)) : "点击放大" } });
+			});
+			if (!bubble.childElementCount) bubble.createSpan({ text: "（无文本）" });
 			return el;
 		}
 		if (kind === "pi.assistant") {
@@ -1500,12 +1625,27 @@ class PiView extends PiViewBase {
 	renderInput() {
 		const box = this.inputBox;
 		box.empty();
-		const ta = box.createEl("textarea", { cls: "pdh-input", attr: { rows: 3, placeholder: "输入指令…  Enter 发送 · Shift+Enter 换行 · Cmd/Ctrl+Enter 转向" } });
+		this.attachStrip = box.createDiv({ cls: "pdh-attach-strip" }); // 图片附件预览条（issue #233），空时隐藏
+		const ta = box.createEl("textarea", { cls: "pdh-input", attr: { rows: 3, placeholder: "输入指令…  Enter 发送 · Shift+Enter 换行 · Cmd/Ctrl+Enter 转向 · / 命令 · @ 文件 · 可粘贴 / 拖入图片" } });
 		this.textarea = ta;
 		ta.addEventListener("keydown", (ev) => this.onInputKeydown(ev));
 		ta.addEventListener("input", () => this.updateCommandPalette());
 		ta.addEventListener("click", () => this.updateCommandPalette());
 		ta.addEventListener("blur", () => window.setTimeout(() => this.closeCommandPalette(), 150));
+		// 图片：粘贴剪贴板里的图片文件；拖拽到输入区（不让 Obsidian 把文件打开）
+		ta.addEventListener("paste", (ev) => {
+			const files = [...(ev.clipboardData?.items ?? [])].filter((it) => it.kind === "file" && IMAGE_MIME_OK.has(it.type)).map((it) => it.getAsFile()).filter(Boolean);
+			if (files.length) { ev.preventDefault(); void this.addImageFiles(files); }
+		});
+		for (const name of ["dragenter", "dragover"]) box.addEventListener(name, (ev) => { ev.preventDefault(); ev.stopPropagation(); box.addClass("drag"); });
+		box.addEventListener("dragleave", (ev) => { if (!box.contains(ev.relatedTarget)) box.removeClass("drag"); });
+		box.addEventListener("drop", (ev) => {
+			ev.preventDefault();
+			ev.stopPropagation();
+			box.removeClass("drag");
+			const files = [...(ev.dataTransfer?.files ?? [])];
+			if (files.length) void this.addImageFiles(files);
+		});
 		const row = box.createDiv({ cls: "pdh-input-row" });
 		this.sendBtn = row.createEl("button", { cls: "pdh-btn mod-cta", text: "发送" });
 		this.sendBtn.onclick = () => void this.send("send");
@@ -1513,9 +1653,52 @@ class PiView extends PiViewBase {
 		this.steerBtn.onclick = () => void this.send("steer");
 		this.abortBtn = row.createEl("button", { cls: "pdh-btn", text: "中止" });
 		this.abortBtn.onclick = () => void this.abort();
-		this.pathBtn = row.createEl("button", { cls: "pdh-btn", text: "📎 插入当前笔记路径", title: "只插入相对路径；agent 自己读笔记" });
+		this.pathBtn = row.createEl("button", { cls: "pdh-btn", text: "📎 插入当前笔记路径", title: "只插入相对路径；agent 自己读笔记。引用其他文件用 @" });
 		this.pathBtn.onclick = () => this.insertPath();
+		this.attachBtn = row.createEl("button", { cls: "pdh-btn", text: "🖼 图片", title: "附加图片（png / jpeg / gif / webp，单条最多 8 张）；也可直接粘贴或拖入输入框" });
+		this.fileInput = row.createEl("input", { attr: { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", multiple: true }, cls: "pdh-file-input" });
+		this.attachBtn.onclick = () => this.fileInput.click();
+		this.fileInput.onchange = async () => { await this.addImageFiles([...this.fileInput.files]); this.fileInput.value = ""; };
 		this.queueNote = row.createSpan({ cls: "pdh-note" });
+		this.renderAttachments(true);
+	}
+	// ---------- 图片附件（issue #233）：入列前按 host 的限制拦下并说明；归插件，面板关了再开还在 ----------
+	async addImageFiles(files) {
+		for (const f of files) {
+			const bytes = new Uint8Array(await f.arrayBuffer());
+			this.addAttachment({ mimeType: f.type, data: bytesToBase64(bytes), name: f.name || null });
+		}
+	}
+	/** @ 候选里选中的保管库图片（issue #232）。 */
+	async attachVaultImage(file) {
+		const buf = await this.p.app.vault.readBinary(file);
+		this.addAttachment({ mimeType: IMAGE_EXT_MIME[String(file.extension).toLowerCase()], data: bytesToBase64(new Uint8Array(buf)), name: file.name });
+	}
+	addAttachment({ mimeType, data, name }) {
+		const r = imageAttachmentCheck({ mimeType, data, count: this.p.attachments.length });
+		if (!r.ok) { new (obsidian.Notice)(`${name ? name + "：" : ""}${r.reason}`, 5000); return false; }
+		this.p.attachments.push({ mimeType, data, name });
+		this.renderAttachments();
+		return true;
+	}
+	/** 预览条：缩略图 + 大小 + 删除；当前模型不支持图片输入时直说（host 仍会入库并在回复里附说明）。 */
+	renderAttachments(force = false) {
+		const strip = this.attachStrip;
+		if (!strip) return;
+		const list = this.p.attachments;
+		const ok = modelAcceptsImages(this.p.catalog, this.p.view?.docs?.["pi.agent"]);
+		const sig = `${list.length}:${list.map((a) => a.name + a.data.length).join("|")}:${ok}`;
+		if (!force && sig === this.attachSig) return;
+		this.attachSig = sig;
+		strip.hidden = !list.length;
+		strip.empty();
+		list.forEach((a, i) => {
+			const cell = strip.createSpan({ cls: "pdh-att" });
+			cell.createEl("img", { attr: { src: `data:${a.mimeType};base64,${a.data}`, alt: a.name ?? "图片", title: a.name ?? "图片" } });
+			cell.createSpan({ cls: "pdh-att-size", text: fmtImageSize(a.data.length) });
+			cell.createEl("button", { cls: "pdh-att-x", text: "×", attr: { type: "button", title: "移除" } }).onclick = () => { this.p.attachments.splice(i, 1); this.renderAttachments(); };
+		});
+		if (list.length && !ok) strip.createSpan({ cls: "pdh-att-warn", text: "⚠ 当前模型不支持图片输入：图会留在会话记录里，但不进模型上下文" });
 	}
 	updateInput(busy) {
 		if (!this.sendBtn) return;
@@ -1538,7 +1721,7 @@ class PiView extends PiViewBase {
 		ta.focus();
 		ta.selectionStart = ta.selectionEnd = start + insert.length;
 	}
-	// ---------- / 命令面板（issue #201）：当前行是 "/xxx"（无空格）时弹候选；↑↓ 选、Enter/Tab 插入、Esc 关 ----------
+	// ---------- / 命令面板（issue #201）与 @ 文件候选（issue #232）：当前行是 "/xxx"（无空格）或 "@xxx" 时弹候选；↑↓ 选、Enter/Tab 插入、Esc 关 ----------
 	onInputKeydown(ev) {
 		if (this.palette) {
 			if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
@@ -1565,14 +1748,33 @@ class PiView extends PiViewBase {
 	async updateCommandPalette() {
 		const ta = this.textarea;
 		if (!ta) return;
-		const pre = commandPrefix(ta.value, ta.selectionStart ?? ta.value.length);
-		if (!pre) {
-			this.closeCommandPalette();
+		const caret = ta.selectionStart ?? ta.value.length;
+		const pre = commandPrefix(ta.value, caret);
+		if (pre) {
+			await this.p.loadCustomCommands();
+			this.openCommandPaletteItems(pre, commandCandidates(pre.token, this.p.allCommands()), "command");
 			return;
 		}
-		await this.p.loadCustomCommands();
-		const items = commandCandidates(pre.token, this.p.allCommands());
-		this.openCommandPaletteItems(pre, items);
+		const men = mentionPrefix(ta.value, caret);
+		if (men) { this.openCommandPaletteItems(men, this.mentionItems(men.token), "mention"); return; }
+		this.closeCommandPalette();
+	}
+	/** 保管库文件（跳过隐藏目录）与匹配器：有 Obsidian 的 fuzzySearch 就用（路径模糊匹配，文件夹名也能打），没有退回子串。 */
+	vaultFiles() {
+		return (this.p.app.vault.getAllLoadedFiles?.() ?? []).map((f) => Object.assign(vaultFileModel(f) ?? {}, { raw: f })).filter((f) => f.path);
+	}
+	matcher() {
+		if (typeof obsidian.prepareQuery === "function" && typeof obsidian.fuzzySearch === "function") return (q, _name, path) => { const r = obsidian.fuzzySearch(obsidian.prepareQuery(q), path); return r ? { score: r.score } : null; };
+		return substringMatch;
+	}
+	mentionItems(token) {
+		return fileCandidates(token, this.vaultFiles(), this.matcher()).map((f) => ({
+			kind: "file",
+			file: f,
+			name: f.isFolder ? f.name + "/" : f.name,
+			description: f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "（保管库根目录）",
+			source: f.isFolder ? "文件夹" : IMAGE_EXT_MIME[f.ext] ? "图片" : f.ext || "",
+		}));
 	}
 	/** 把输入区填成 text 并弹出面板（/help 用）。 */
 	openCommandPalette(text) {
@@ -1585,20 +1787,21 @@ class PiView extends PiViewBase {
 		}
 		void this.updateCommandPalette();
 	}
-	openCommandPaletteItems(pre, items) {
+	openCommandPaletteItems(pre, items, mode = "command") {
 		let box = this.paletteBox;
 		if (!box) {
 			box = this.inputBox.createDiv({ cls: "pdh-palette" });
 			this.paletteBox = box;
 		}
-		this.palette = { pre, items, active: Math.max(0, items.findIndex((c) => c.name.startsWith(pre.token))) };
+		this.palette = { pre, items, mode, active: Math.max(0, items.findIndex((c) => c.name.startsWith(mode === "command" ? "/" + pre.token : pre.token))) };
 		box.empty();
 		if (!items.length) {
-			box.createDiv({ cls: "pdh-palette-item muted", text: pre.token ? `没有匹配「${pre.token}」的命令` : "没有命令（自定义命令放在 ~/.pi/agent/prompts/*.md）" });
+			box.createDiv({ cls: "pdh-palette-item muted", text: mode === "command" ? (pre.token ? `没有匹配「${pre.token}」的命令` : "没有命令（自定义命令放在 ~/.pi/agent/prompts/*.md）") : (pre.token ? `没有匹配「${pre.token}」的文件` : "保管库里没有文件") });
 		}
 		for (const c of items) {
 			const row = box.createDiv({ cls: "pdh-palette-item" });
-			row.createSpan({ cls: "pdh-palette-name", text: `/${c.name}${c.arg ? ` ${c.arg}` : c.argumentHint ? ` ${c.argumentHint}` : ""}` });
+			const label = mode === "command" ? `/${c.name}${c.arg ? ` ${c.arg}` : c.argumentHint ? ` ${c.argumentHint}` : ""}` : c.name;
+			row.createSpan({ cls: "pdh-palette-name", text: label });
 			row.createSpan({ cls: "pdh-palette-desc", text: c.description ?? "" });
 			if (c.source) row.createSpan({ cls: "pdh-palette-src", text: c.source });
 			row.addEventListener("mousedown", (ev) => {
@@ -1627,9 +1830,17 @@ class PiView extends PiViewBase {
 			this.closeCommandPalette();
 			return;
 		}
-		const insert = `/${c.name} `;
 		const start = pal.pre.start;
 		const end = pal.pre.end;
+		let insert = `/${c.name} `;
+		if (pal.mode === "mention") {
+			// 文件 / 文件夹 → 反引号相对路径（agent 自己 read / 列目录）；图片 → 作为附件，@token 原样去掉
+			const pick = mentionPick(c.file);
+			if (pick.kind === "image") {
+				void this.attachVaultImage(c.file.raw);
+				insert = "";
+			} else insert = pick.insert + " ";
+		}
 		ta.value = ta.value.slice(0, start) + insert + ta.value.slice(end);
 		ta.focus();
 		ta.selectionStart = ta.selectionEnd = start + insert.length;
@@ -1642,7 +1853,8 @@ class PiView extends PiViewBase {
 	}
 	async send(decision) {
 		const raw = (this.textarea?.value ?? "").trim();
-		if (!raw) return;
+		const images = askImages(this.p.attachments); // 图片附件随提问一起发（issue #233）
+		if (!raw && !images.length) return;
 		// 命令（issue #201）：host 命令就地执行；自定义命令按模板展开后发送；不认识的命令不发送
 		const resolved = resolveCommand(raw, this.p.allCommands());
 		if (resolved.kind === "unknown") {
@@ -1660,15 +1872,20 @@ class PiView extends PiViewBase {
 			return;
 		}
 		const content = resolved.kind === "custom" ? resolved.content : raw;
-		if (!content) {
+		if (!content && !images.length) {
 			new (obsidian.Notice)("命令展开后是空的", 3000);
 			return;
 		}
 		const busy = Boolean(this.p.view?.docs?.["pi.live"]?.run);
-		const body = askBody({ content, decision, busy, session: this.p.sessionName });
+		const body = askBody({ content, decision, busy, session: this.p.sessionName, images });
 		this.textarea.value = "";
 		try {
-			await this.p.ask(content, { whenBusy: body.whenBusy });
+			const r = await this.p.ask(content, { whenBusy: body.whenBusy, images });
+			if (r?.imageNotes?.length) new (obsidian.Notice)(`图片已整理：${r.imageNotes.join("；")}`, 6000); // 入库前的缩放 / 转码 / 剔除说明
+			if (images.length) {
+				this.p.attachments = [];
+				this.renderAttachments();
+			}
 			if (this.queueNote) {
 				this.queueNote.textContent = !busy ? "" : body.whenBusy === "steer" ? "已转向当前 run" : "已排队：当前 run 结束后执行";
 				window.setTimeout(() => this.queueNote && (this.queueNote.textContent = ""), 4000);
@@ -1715,6 +1932,7 @@ class PiDurableHostPlugin extends PiPluginBase {
 		this.catalog = null; // 模型目录（GET /api/models，refreshStatus 时刷新）
 		this.archive = null; // 归档区（issue #199）：{ conv, before, entries, hasMore, loading }
 		this.fold = newFold(); // 轮次折叠：展开的轮次 / 最近自动展开的那一轮（面板关了再开还在；换会话重置）
+		this.attachments = []; // 待发的图片附件（issue #233）：{ mimeType, data, name }，归插件（面板关了再开还在）
 		this.customCommands = []; // pi prompts（GET /api/commands），打开面板时刷新
 		this.handshake = null;
 		this.prev = { busy: false, failure: null, waiting: 0 }; // 通知的转移检测基线
@@ -2109,10 +2327,10 @@ class PiDurableHostPlugin extends PiPluginBase {
 
 	// ---------- 提问（issue #178 / #179）----------
 	/** 发到本保管库会话：未绑定先绑定；发送前保存当前文件；忙时 followUp 排队 / steer 转向。 */
-	async ask(content, { whenBusy = "followUp" } = {}) {
+	async ask(content, { whenBusy = "followUp", images = [] } = {}) {
 		if (!this.conn?.exists) await this.bindVaultSession();
 		await this.saveActiveFile();
-		const r = await this.api.post("/api/ask", { session: this.sessionName, content, whenBusy });
+		const r = await this.api.post("/api/ask", askBody({ content, decision: "send", busy: whenBusy === "steer", session: this.sessionName, images }));
 		// 发送即视为「忙」：轮询退路里比轮询间隔还短的 run，下一帧看到空闲才算一次完成（否则没有完成通知）；SSE 模式下由 live 帧覆盖
 		if (r?.accepted !== false) this.prev.busy = true;
 		return r;
@@ -2510,6 +2728,21 @@ module.exports.__internals = {
 	newFold,
 	runHeadModel,
 	runPreview,
+	askImages,
+	bytesToBase64,
+	entryImageUrl,
+	fileCandidates,
+	fmtImageSize,
+	imageAttachmentCheck,
+	IMAGE_EXT_MIME,
+	IMAGE_MAX_B64,
+	IMAGE_MAX_COUNT,
+	IMAGE_MIME_OK,
+	mentionPick,
+	mentionPrefix,
+	modelAcceptsImages,
+	substringMatch,
+	vaultFileModel,
 	stripMd,
 	tailGroups,
 	toggleRunFold,

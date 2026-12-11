@@ -115,6 +115,9 @@ config** — durable sessions, tools, the approval gate, checkups and observabil
 - **Panel**: transcript tail (60 entries by default, "show earlier"), markdown rendering, tool cards (command / path / status /
   elapsed / time since last output / output tail), streaming answers, pending-approval list (approve & continue / reject).
   Input: Enter sends (queued while busy), Shift+Enter newline, Cmd/Ctrl+Enter steer, "Abort"
+- **`@` file picker and image input**: type `@` to fuzzy-pick a file / folder (inserted as a backticked relative path for the agent to `read`; picking an
+  image attaches it). Images also go in via the 🖼 button, paste or drag-drop (≤8 per message, ≤10MB each, png / jpeg / gif / webp); a preview strip rides
+  along with the prompt, the host rescales / transcodes / drops them for the session model before storing, and image blocks in the transcript open enlarged
 - **Folded rounds**: every round is a card that by default shows a one-line head (no. · time · prompt → answer preview · stats; full
   text in the tooltip); click to open. The latest round opens by itself (so does each new round; one you closed stays closed), and the panel
   header has a single expand-all / collapse-all button that reads "collapse all" whenever anything is open and "expand all" only when

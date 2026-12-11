@@ -605,3 +605,65 @@ test("dev.mjs 的 check 脚本（在 Obsidian 里执行的模板）代入占位�
 	assert.doesNotThrow(() => new Function(code)); // 只解析，不执行
 	assert.ok(code.includes("pdh-run") && code.includes("全部展开"), "检查里含轮次折叠的断言");
 });
+
+test("图片附件与 @ 文件（issue #232 / #233）：附件规整（类型 / base64 / 大小 / 数量）、请求体、模型是否支持图片、图片块地址；@ 前缀识别、候选过滤排序、选中结果", () => {
+	const png = "iVBORw0KGgo=";
+	assert.equal(I.imageAttachmentCheck({ mimeType: "image/png", data: png }).ok, true);
+	assert.match(I.imageAttachmentCheck({ mimeType: "image/bmp", data: png }).reason, /不支持/);
+	assert.match(I.imageAttachmentCheck({ mimeType: "image/png", data: "不是base64" }).reason, /base64/);
+	assert.match(I.imageAttachmentCheck({ mimeType: "image/png", data: png, count: 8 }).reason, /最多 8 张/);
+	assert.equal(I.imageAttachmentCheck({ mimeType: "image/png", data: png, count: 7 }).ok, true);
+	assert.equal(I.imageAttachmentCheck({ mimeType: "image/jpeg", data: "A".repeat(I.IMAGE_MAX_B64 + 1) }).ok, false, "超过 10MB");
+	assert.deepEqual(I.askImages([{ mimeType: "image/png", data: png, name: "a.png" }, { mimeType: "image/jpeg", data: png }]), [{ mimeType: "image/png", data: png, filename: "a.png" }, { mimeType: "image/jpeg", data: png }]);
+	assert.equal(I.bytesToBase64(new Uint8Array([1, 2, 3])), "AQID");
+	assert.equal(I.bytesToBase64(new Uint8Array(0x9000).fill(65)).length, (0x9000 / 3) * 4, "分块拼接不爆栈");
+	assert.equal(I.fmtImageSize(4096), "3KB");
+	assert.equal(I.fmtImageSize(Math.round((1.5 * 1024 * 1024) / 0.75)), "1.5MB");
+	const img = { mimeType: "image/png", data: png };
+	assert.deepEqual(I.askBody({ content: "", decision: "send", busy: false, session: "s", images: [img] }), { session: "s", content: "", whenBusy: "followUp", images: [img] }, "只有图没有字也发（host 用占位）");
+	assert.equal("images" in I.askBody({ content: "x", decision: "send", busy: false, session: "s", images: [] }), false, "没有附件不带 images 字段");
+	const cat = I.modelCatalogFrom({ providers: [{ id: "z", name: "Z", models: [{ id: "v", input: ["text", "image"] }, { id: "t", input: ["text"] }, { id: "u" }] }] });
+	assert.equal(I.modelAcceptsImages(cat, { model: { provider: "z", modelId: "v" } }), true);
+	assert.equal(I.modelAcceptsImages(cat, { model: { provider: "z", modelId: "t" } }), false);
+	assert.equal(I.modelAcceptsImages(cat, { model: { provider: "z", modelId: "u" } }), false, "目录里没写 input 按不支持");
+	assert.equal(I.modelAcceptsImages(cat, { model: { provider: "z", modelId: "gone" } }), true, "目录里没有这个模型：不拦");
+	assert.equal(I.modelAcceptsImages(null, null), true);
+	assert.equal(I.entryImageUrl("http://h", "tok", 12, 0), "http://h/api/entry-image?id=12&block=0&token=tok");
+	assert.equal(I.entryImageUrl("http://h", "", 12, 3), "http://h/api/entry-image?id=12&block=3");
+	// @ 前缀：行首或空白后；已有空格不再匹配；多行按光标所在行
+	assert.deepEqual(I.mentionPrefix("@read", 5), { start: 0, end: 5, token: "read" });
+	assert.deepEqual(I.mentionPrefix("看 @docs/a", 9), { start: 2, end: 9, token: "docs/a" });
+	assert.equal(I.mentionPrefix("a@b", 3), null, "@ 前面不是空白 / 行首");
+	assert.equal(I.mentionPrefix("@ a", 3), null, "@ 后已有空格：不再匹配");
+	assert.deepEqual(I.mentionPrefix("x@y @z", 6), { start: 4, end: 6, token: "z" }, "start 是 @ 的位置，不是前面的空白");
+	assert.equal(I.mentionPrefix("@", 1)?.token, "", "刚敲入 @");
+	assert.equal(I.mentionPrefix("邮件 a@b.com", 11), null);
+	assert.equal(I.mentionPrefix("第一行\n@d", 6)?.start, 4, "多行按光标所在行");
+	assert.equal(I.mentionPrefix("", 0), null);
+	// 候选：空 token 按最近修改；名字子串 > 路径子串；同分文件夹排后
+	const files = [
+		{ path: "README.md", name: "README.md", mtime: 10, isFolder: false, ext: "md" },
+		{ path: "docs/README.md", name: "README.md", mtime: 5, isFolder: false, ext: "md" },
+		{ path: "docs/design/x.md", name: "x.md", mtime: 7, isFolder: false, ext: "md" },
+		{ path: "assets/a.png", name: "a.png", mtime: 20, isFolder: false, ext: "png" },
+		{ path: "docs", name: "docs", mtime: 0, isFolder: true, ext: "" },
+	];
+	assert.deepEqual(I.fileCandidates("", files).map((f) => f.path), ["assets/a.png", "README.md", "docs/design/x.md", "docs/README.md", "docs"]);
+	assert.deepEqual(I.fileCandidates("read", files).map((f) => f.path), ["docs/README.md", "README.md"], "名字子串优先，同分按路径（localeCompare，不分大小写）");
+	assert.deepEqual(I.fileCandidates("design", files).map((f) => f.path), ["docs/design/x.md"], "路径子串");
+	assert.deepEqual(I.fileCandidates("zzz", files), []);
+	assert.equal(I.fileCandidates("", files, I.substringMatch, 2).length, 2);
+	assert.deepEqual(I.fileCandidates("plan", [{ path: "plan", name: "plan", isFolder: true, ext: "" }, { path: "notes/plan.md", name: "plan.md", isFolder: false, ext: "md" }]).map((f) => f.path), ["notes/plan.md", "plan"], "同分文件夹排后");
+	assert.deepEqual(I.fileCandidates("a", [{ path: "a/x.md", name: "x.md", isFolder: false, ext: "md" }], (q, name, path) => (path.includes(q) ? { score: 5 } : null)), [{ path: "a/x.md", name: "x.md", isFolder: false, ext: "md" }], "匹配器可注入（Obsidian fuzzySearch）");
+	assert.equal(I.vaultFileModel({ path: ".obsidian/x.json", name: "x.json", extension: "json" }), null, "隐藏目录跳过");
+	assert.equal(I.vaultFileModel({ path: "a/.trash/b.md", name: "b.md", extension: "md" }), null);
+	assert.deepEqual(I.vaultFileModel({ path: "a/b.md", name: "b.md", extension: "md", stat: { mtime: 3 } }), { path: "a/b.md", name: "b.md", mtime: 3, isFolder: false, ext: "md" });
+	assert.equal(I.vaultFileModel({ path: "a", name: "a", children: [] }).isFolder, true, "文件夹没有 extension");
+	assert.equal(I.vaultFileModel(null), null);
+	// 选中：文件 / 文件夹 → 反引号相对路径；图片 → 附件
+	assert.deepEqual(I.mentionPick(files[0]), { kind: "path", insert: "`README.md`" });
+	assert.deepEqual(I.mentionPick(files[4]), { kind: "path", insert: "`docs/`" }, "文件夹以 / 结尾");
+	assert.deepEqual(I.mentionPick(files[3]), { kind: "image", path: "assets/a.png", mimeType: "image/png" });
+	assert.equal(I.mentionPick({ path: "x.JPG", ext: "jpg" }).mimeType, "image/jpeg");
+	assert.equal(I.mentionPick({ path: "x.md", ext: "md" }).kind, "path");
+});

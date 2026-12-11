@@ -7,10 +7,11 @@
 //   node tools/obsidian-plugin/dev.mjs eval '<js>' [--cdp 9229]  在 Obsidian 主窗口里执行 JS 并打印结果
 //   node tools/obsidian-plugin/dev.mjs shot <输出.png>              截 Obsidian 主窗口
 //   node tools/obsidian-plugin/dev.mjs check [--base http://127.0.0.1:7699] [--cdp 9229]
-//                                                               在真实 Obsidian 里跑 90 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
+//                                                               在真实 Obsidian 里跑 98 项断言：加载、状态栏、命令、面板、连接、绑定、一次工具往返、审批（点通知按钮）、
 //                                                               就笔记提问、处理选区、插入回答、异常结束 / 中止的通知、SSE 被拒时的轮询退路、设置页与模型切换、回答里的链接、/ 命令面板（临时放一个 pi prompt）、agent 改笔记的 diff 与回滚（临时笔记）、归档分页回看（用重置造分隔线）、一键启动（会停掉再用插件拉起开发 daemon）（脚本在 7698 起 SSE 阻断代理）；
 //                                                               轮次折叠穿插在前半段：一体按钮（有展开的就显示「全部收起」）/ 点一次全收起 / 「全部展开」连藏着的轮次一起 / 点头部只动一轮且阅读位置不跳 / 新一轮自动展开、收起的不反弹 / 实时区挂在最新一轮里，归档区同样按轮次折叠
-//                                                               （多窗口时加 --window <保管库名>）
+//                                                               图片输入（粘贴 → 预览条 → 发送 → 图片块渲染）与 @ 文件浏览穿插在后半段
+//                                                               （多窗口时加 --window <保管库名>；保管库里挂着大目录且没在 Obsidian 里排除时，写盘会让渲染进程全量重扫卡几分钟——对着仓库自带的 workspace 保管库跑最稳）
 //                                                               （会调模型、临时切两次会话——对着开发 daemon 跑：node scripts/dev-daemon.mjs start）
 //
 // 前提：Obsidian 以调试端口启动（先完全退出，再）：
@@ -151,7 +152,7 @@ if (cmd === "install") {
 		let last = t0;
 		const DEADLINE = t0 + 12 * 60_000; // 整体截止：超了就不再等，把已做的结果交回去（外层超时会丢掉全部输出）
 		const overtime = () => Date.now() > DEADLINE;
-		const check = (name, ok, detail) => { const now = Date.now(); checks.push({ name, ok: Boolean(ok), detail: detail ? String(detail) + " «" + ((now - last) / 1000).toFixed(1) + "s»" : "«" + ((now - last) / 1000).toFixed(1) + "s»", ms: now - last }); last = now; };
+		const check = (name, ok, detail) => { const now = Date.now(); checks.push({ name, ok: Boolean(ok), detail: detail ? String(detail) + " «" + ((now - last) / 1000).toFixed(1) + "s»" : "«" + ((now - last) / 1000).toFixed(1) + "s»", ms: now - last }); last = now; (window.__pdhCheckLog = window.__pdhCheckLog || []).push((ok ? "✔ " : "✖ ") + name + " " + new Date().toISOString().slice(11, 19)); };
 		let info = ${CHECKS};
 		check("插件已加载", info.loaded, info.vault);
 		const P = app.plugins.plugins["pi-durable-host"];
@@ -228,7 +229,7 @@ if (cmd === "install") {
 				const isOpen = (r) => Boolean(r) && r.classList.contains("open") && head(r).getAttribute("aria-expanded") === "true";
 				const btn = V.runToggle;
 				const visibleOpen = () => runs().filter((r) => r.classList.contains("open")).length;
-				check("轮次折叠：最新一轮自动展开（正文挂在这一轮里），头部是按钮、带序号 · 时间 · 提问预览 → 回答预览 · 统计", runs().length >= 2 && isOpen(lastRun()) && Boolean(body(lastRun())) && [...body(lastRun()).querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(marker)) && runs().every((r) => head(r)?.tagName === "BUTTON" && /^#[0-9]+ · /.test(head(r).querySelector(".pdh-run-when")?.textContent ?? "") && head(r).querySelector(".pdh-run-prompt")?.textContent.length > 0) && /轮响应 · [0-9]+ 次工具/.test(head(lastRun()).querySelector(".pdh-run-stats")?.textContent ?? "") && /^→ /.test(head(lastRun()).querySelector(".pdh-run-ans")?.textContent ?? ""), JSON.stringify(runs().map((r) => head(r).innerText.replace(/\s+/g, " ").slice(0, 70))));
+				check("轮次折叠：最新一轮自动展开（正文挂在这一轮里），头部是按钮、带序号 · 时间 · 提问预览 → 回答预览 · 统计", runs().length >= 2 && isOpen(lastRun()) && Boolean(body(lastRun())) && [...body(lastRun()).querySelectorAll(".msg.agent .e-body.md")].some((el) => el.textContent.includes(marker)) && runs().every((r) => head(r)?.tagName === "BUTTON" && /^#[0-9]+( · .+)?$/.test(head(r).querySelector(".pdh-run-when")?.textContent ?? "") && head(r).querySelector(".pdh-run-prompt")?.textContent.length > 0) /* 残缺轮次（没有用户条目）只有序号没有时间 */ && /轮响应 · [0-9]+ 次工具/.test(head(lastRun()).querySelector(".pdh-run-stats")?.textContent ?? "") && /^→ /.test(head(lastRun()).querySelector(".pdh-run-ans")?.textContent ?? ""), JSON.stringify(runs().map((r) => head(r).innerText.replace(/\s+/g, " ").slice(0, 70))));
 				// 归一：只剩最新一轮开着（上一轮检查可能留下别的开着的）
 				if (visibleOpen() > 1) { btn.click(); await sleep(80); }
 				if (visibleOpen() === 0) { head(lastRun()).click(); await sleep(80); }
@@ -246,20 +247,32 @@ if (cmd === "install") {
 				const t = V.transcript;
 				t.scrollTop = Math.round((t.scrollHeight - t.clientHeight) / 2);
 				const tTop = t.getBoundingClientRect().top;
-				const above = runs().filter((r) => r.getBoundingClientRect().bottom <= tTop);
-				const anchorEl = [...t.children].find((c) => c.classList.contains("pdh-run") && c.getBoundingClientRect().top >= tTop - 1) ?? null;
+				if (t.scrollHeight > t.clientHeight + 2) { t.scrollTop = t.scrollHeight; await sleep(50); } // 可滚就先滚到底，让上方有轮次
+				const above = runs().filter((r) => r.getBoundingClientRect().bottom <= t.getBoundingClientRect().top);
+				if (!above.length) {
+					// 视口上方没有轮次（内容不足一屏）：没有滚动位置可保持，只验证收起 / 展开只动这一轮
+					const r0 = runs()[0];
+					head(r0).click(); await sleep(80);
+					const c0 = runs()[0];
+					const ok0 = c0.classList.contains("closed") && !body(c0) && runs().slice(1).every((r) => isOpen(r)) && btn.textContent === "全部收起";
+					head(c0).click(); await sleep(80);
+					check("点轮次头部收起 / 展开只动这一轮（视口上方没有轮次：阅读位置部分跳过）", ok0 && isOpen(runs()[0]) && Boolean(body(runs()[0])) && btn.textContent === "全部收起", JSON.stringify({ runs: runs().length, ok0 }));
+				} else {
+				const tTop0 = t.getBoundingClientRect().top;
+					const anchorEl = [...t.children].find((c) => c.getBoundingClientRect().top >= tTop0 - 1) ?? [...t.children].find((c) => c.getBoundingClientRect().bottom > tTop0) ?? null; // 第一个完整可见的区块，没有就取跨过视口顶的那一个（与实现 anchorAt 同规则）
 				const a0 = anchorEl?.getBoundingClientRect().top ?? null;
 				const target = above.at(-1);
-				head(target).click(); await sleep(80); // 收起（这一轮的 DOM 会重建，之后按 firstId 重新找）
+					head(target).click(); await sleep(80); // 收起（这一轮的 DOM 会重建，之后按 firstId 重新找）
 				const closedNow = runs().find((r) => r.dataset.first === target.dataset.first);
 				const a1 = anchorEl.isConnected ? anchorEl.getBoundingClientRect().top : null;
 				const othersOpen = runs().filter((r) => r !== closedNow).every((r) => isOpen(r));
 				const btnAfterClose = btn.textContent; // 其余都开着 → 仍是「全部收起」
-				head(closedNow).click(); await sleep(80); // 再展开
+					head(closedNow).click(); await sleep(80); // 再展开
 				const reopened = runs().find((r) => r.dataset.first === target.dataset.first);
 				const btnAfterReopen = btn.textContent;
 				const a2 = anchorEl.isConnected ? anchorEl.getBoundingClientRect().top : null;
-				check("点轮次头部收起 / 展开只动这一轮；其余开着时按钮一直是「全部收起」；视口里的轮次不跳（阅读位置保持）", above.length > 0 && Boolean(anchorEl) && closedNow.classList.contains("closed") && !body(closedNow) && othersOpen && btnAfterClose === "全部收起" && isOpen(reopened) && Boolean(body(reopened)) && btnAfterReopen === "全部收起" && Math.abs(a1 - a0) <= 2 && Math.abs(a2 - a0) <= 2, JSON.stringify({ above: above.length, a0, a1, a2, first: target.dataset.first, closed: closedNow.classList.contains("closed"), noBody: !body(closedNow), othersOpen, btnAfterClose, reopened: isOpen(reopened) && Boolean(body(reopened)), btnAfterReopen }));
+				check("点轮次头部收起 / 展开只动这一轮；其余开着时按钮一直是「全部收起」；视口里的轮次不跳（阅读位置保持）", Boolean(anchorEl) && closedNow.classList.contains("closed") && !body(closedNow) && othersOpen && btnAfterClose === "全部收起" && isOpen(reopened) && Boolean(body(reopened)) && btnAfterReopen === "全部收起" && Math.abs(a1 - a0) <= 2 && Math.abs(a2 - a0) <= 2, JSON.stringify({ above: above.length, a0, a1, a2, first: target.dataset.first, closed: closedNow.classList.contains("closed"), noBody: !body(closedNow), othersOpen, btnAfterClose, reopened: isOpen(reopened) && Boolean(body(reopened)), btnAfterReopen }));
+				}
 				// 用户报的场景：只有最新一轮开着 → 按钮显示「全部收起」→ 点一次全收起
 				btn.click(); await sleep(80);
 				head(lastRun()).click(); await sleep(80);
@@ -288,7 +301,7 @@ if (cmd === "install") {
 				await sleep(300);
 				const kept = kidsBefore.filter((n) => [...V.transcript.children].includes(n)).length;
 				sel.removeAllRanges();
-				check("面板文字可选中（user-select: text），选区在刷新 / live 帧后保持", getComputedStyle(bubble).userSelect === "text" && pickedLen > 0 && afterPoll === pickedLen && afterLive === pickedLen && kept === kidsBefore.length, JSON.stringify({ userSelect: getComputedStyle(bubble).userSelect, pickedLen, afterPoll, afterLive, kept: kept + "/" + kidsBefore.length }));
+				check("面板文字可选中（user-select: text），选区在刷新 / live 帧后保持", getComputedStyle(bubble).userSelect === "text" && pickedLen > 0 && afterPoll === pickedLen && afterLive === pickedLen && kept === kidsBefore.length, JSON.stringify({ userSelect: getComputedStyle(bubble).userSelect, pickedLen, afterPoll, afterLive, kept: kept + "/" + kidsBefore.length, bubbleConnected: bubble.isConnected, ranges: sel.rangeCount, active: (document.activeElement?.className || document.activeElement?.tagName || "") + "" }));
 			}
 			check("输入区回到空闲（中止 / 转向禁用）", V.abortBtn.disabled === true && V.steerBtn.disabled === true);
 			check("daemon 当前会话仍未变", (await (await fetch(${JSON.stringify(base)} + "/api/sessions")).json()).current === before.current);
@@ -616,6 +629,57 @@ if (cmd === "install") {
 			fsx.rmSync(promptFile, { force: true });
 			if (!hadDir) fsx.rmSync(promptsDir, { recursive: true, force: true });
 			V = await panel();
+			// 图片输入（issue #233）：画一张红块 png → 粘贴事件 → 预览条 → 不支持的类型入列时拦下 → 连同文字发送 → 附件清空、用户条目带 image 块 → 面板渲染出图片
+			// @ 文件浏览（issue #232）：输入 @ 弹候选（最近修改在前）→ 过滤 → Enter 插入反引号路径 → 选保管库图片入附件、@ 去掉
+			{
+				const ta = V.textarea;
+				const pngFile = await new Promise((res) => { const c = document.createElement("canvas"); c.width = c.height = 8; const g = c.getContext("2d"); g.fillStyle = "#ff0000"; g.fillRect(0, 0, 8, 8); c.toBlob((b) => res(new File([b], "red.png", { type: "image/png" })), "image/png"); });
+				const dt = new DataTransfer(); dt.items.add(pngFile);
+				ta.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+				for (let i = 0; i < 30 && P.attachments.length < 1; i++) await sleep(100);
+				const strip = V.attachStrip;
+				check("粘贴图片 → 预览条（缩略图 + 大小 + 删除按钮）", P.attachments.length === 1 && P.attachments[0].name === "red.png" && strip.hidden === false && Boolean(strip.querySelector("img")) && /B$/.test(strip.querySelector(".pdh-att-size")?.textContent ?? "") && Boolean(strip.querySelector(".pdh-att-x")), JSON.stringify({ n: P.attachments.length, hidden: strip.hidden, warn: strip.querySelector(".pdh-att-warn")?.textContent ?? "" }));
+				await V.addImageFiles([new File([new Uint8Array([1, 2, 3])], "x.bmp", { type: "image/bmp" })]);
+				check("不支持的图片类型在入列时就拦下并提示（不让 daemon 拒）", P.attachments.length === 1 && [...qAll(".notice")].some((n) => (n.textContent ?? "").includes("不支持的图片类型")), "attachments=" + P.attachments.length);
+				ta.value = "这张图是什么颜色？只回复颜色的名字。";
+				const usersBeforeImg = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user").length;
+				await V.send("send");
+				let imgEntry = null;
+				for (let i = 0; i < 300 && !overtime(); i++) {
+					await sleep(200);
+					const u = (P.view?.entries ?? []).filter((e) => e.kind === "pi.user");
+					if (u.length > usersBeforeImg && !P.view?.docs?.["pi.live"]?.run) { imgEntry = u.at(-1); break; }
+				}
+				V.renderTranscript();
+				const imgEl = imgEntry ? V.transcript.querySelector('.msg.user img.pdh-img[src*="id=' + imgEntry.id + '"]') : null;
+				const imgOk = await new Promise((res) => { if (!imgEl) return res(false); const probe = new Image(); probe.onload = () => res(probe.naturalWidth === 8); probe.onerror = () => res(false); probe.src = imgEl.src; });
+				check("随提问发送：附件清空、用户条目带 image 块、面板经 /api/entry-image 渲染出图片（8×8 能加载）", P.attachments.length === 0 && strip.hidden === true && Boolean(imgEntry) && (imgEntry?.model?.[0]?.content ?? []).some((b) => b.type === "image") && Boolean(imgEl) && imgOk, JSON.stringify({ entry: imgEntry?.id, blocks: (imgEntry?.model?.[0]?.content ?? []).map((b) => b.type), src: imgEl?.src.slice(-60) ?? "", imgOk }));
+				check("输入区有「🖼 图片」按钮与隐藏的文件选择框", typeof V.attachBtn?.onclick === "function" && V.fileInput?.accept?.includes("image/png"));
+				// @ 文件浏览
+				const type = async (text) => { ta.value = text; ta.selectionStart = ta.selectionEnd = text.length; ta.dispatchEvent(new Event("input", { bubbles: true })); await sleep(400); };
+				await type("@");
+				const names0 = (V.palette?.items ?? []).map((c) => c.name);
+				check("输入 @ 弹出文件候选（最多 20 条，文件夹以 / 结尾）", V.palette?.mode === "mention" && names0.length > 0 && names0.length <= 20 && names0.every((n) => typeof n === "string"), JSON.stringify(names0.slice(0, 6)));
+				const target = note ?? app.vault.getMarkdownFiles()[0];
+				await type("@" + target.name.slice(0, 4));
+				const names1 = (V.palette?.items ?? []).map((c) => c.name);
+				check("@ 后按 token 过滤：目标笔记在候选里", names1.includes(target.name), JSON.stringify(names1.slice(0, 6)));
+				V.palette.active = Math.max(0, names1.indexOf(target.name));
+				ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+				check("Enter 插入反引号相对路径（agent 自己 read），候选关闭", ta.value === "\`" + target.path + "\` " && !V.palette, JSON.stringify(ta.value));
+				await type("@zzz-no-such");
+				check("@ 没有匹配时给出提示", V.palette?.mode === "mention" && (V.palette?.items ?? []).length === 0 && /没有匹配/.test(V.paletteBox?.textContent ?? ""));
+				// @ 选保管库图片 → 进附件（临时放一张图进保管库）
+				const staleImg = app.vault.getAbstractFileByPath("pdh-image-test.png"); if (staleImg) await app.vault.delete(staleImg).catch(() => {});
+				const tmpImg = await app.vault.createBinary("pdh-image-test.png", await pngFile.arrayBuffer());
+				await type("@pdh-image-te");
+				V.palette.active = 0;
+				ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+				for (let i = 0; i < 30 && P.attachments.length < 1; i++) await sleep(100);
+				check("@ 选保管库图片 → 读成附件（预览条），@token 去掉、不插文字", P.attachments.length === 1 && P.attachments[0].name === "pdh-image-test.png" && !ta.value.includes("@") && strip.hidden === false, JSON.stringify({ n: P.attachments.length, text: ta.value }));
+				P.attachments = []; V.renderAttachments(true); ta.value = "";
+				await app.vault.delete(tmpImg);
+			}
 			// diff 与回滚（issue #203）：临时笔记 → 等「文件恢复」拍快照 → agent 用 edit 改它 → 卡片渲染 diff + 「回滚到编辑前」→ 确认 → 内容恢复
 			const staleR = app.vault.getAbstractFileByPath("pdh-rollback-test.md");
 			if (staleR) await app.vault.delete(staleR);
@@ -662,6 +726,8 @@ if (cmd === "install") {
 			await app.vault.delete(rbNote);
 			// 归档区（issue #199）：先压缩一次造出分隔线 → 「查看此前的对话」→ 分页加载到最早 → 归档区渲染 → 顶部补内容不跳滚动位置
 			const post2 = (path, body) => fetch(${JSON.stringify(base)} + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
+			// 归档区默认全收起只对「没展开过」的轮次成立：重置后归档的就是刚才的活跃段，先把活跃段全收起再加载
+			P.setRunsOpen(false); V.renderTranscript();
 			let boundary = I.archiveBoundary(P.view);
 			if (boundary === null) await post2("/api/reset", { session: bound.name, note: "二期归档检查：重置以造出分隔线" }); // 已有分隔线就不动；压缩在短上下文上是空操作，重置一定落分隔线
 			for (let i = 0; i < 300 && !overtime(); i++) {
